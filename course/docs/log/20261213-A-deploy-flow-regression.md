@@ -1,6 +1,6 @@
 # 2026-12-13 A｜部署流程修复与双存储验收
 
-- PR：未创建 · 分支 `codex/fix-deploy-flow`
+- PR：[#7](https://github.com/Jiadezhende/retail-demo-store/pull/7) · 分支 `codex/fix-deploy-flow`
 - 修复提交：`1fee047` · containerd 验收记录提交：`3c5d8d9`
 - 涉及路径：`course/src/cli/commands/deploy/`、`course/src/lib/kubernetes/`、`course/deploy/retail/README.md`
 - 结论：133 项离线测试通过；经典及 containerd 两种 Docker 镜像存储下的 fixed 部署、重复部署与真实购物冒烟均通过。
