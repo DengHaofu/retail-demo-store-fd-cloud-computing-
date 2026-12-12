@@ -25,7 +25,7 @@
 
 containerd 验收使用 Docker Desktop 中的 Engine 28.4.0 / API 1.51，证据确认 `driver-type=io.containerd.snapshotter.v1`。直接使用原经典存储生成的镜像锁：8 个宿主 ID 全部变化，8 个 `pullRef` 全部不变，镜像准备、单平台归档导入和实际运行均通过，无需追加代码修复。
 
-此次结果限于部署修复，不等同于完整破坏性 `status --check` 或正式对照实验。平台当前状态统一见 [TEAM.md](../TEAM.md)。
+此次结果限于部署修复，不等同于完整破坏性 `status --check` 或正式对照实验；部署配置分层改造后的完整 `status --check` 本次未重跑。本机验收后状态见上表，团队交付范围见 [TEAM.md](../TEAM.md)。
 
 ## 环境卡点与处理
 

@@ -119,8 +119,8 @@ T01 商城集成入口见 [T01 的部署交付说明](tasks/T01_实验平台需�
 
 ## 平台当前状态
 
-- 已通过：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、三个 PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、两条 CPU HPA 实际扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server；2026-12-05 完整 `status --check` 8/8 一次通过（`course/.evidence/retail/20261205T064235095833Z-status-check`），Docker Desktop + WSL 重启恢复通过并按 kind skill 重校预算（`20261205T070133388890Z-status-check`）。
-- 待完成或验证：T03 真实控制器与 B2 联调、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启（当前只验证 Docker Desktop + WSL 重启）；T04 生命周期配置修正另记。部署配置分层改造后的完整 `status --check` 尚未重跑；2026-12-13 已补验经典及 containerd 两种 Docker 镜像存储上的 fixed 部署、重复部署与购物冒烟（证据分别为 `course/.evidence/retail/20261212T162844440471Z-deploy`、`20261212T170615702158Z-deploy`）。
-- 当前为 2026-12-13 在 containerd 存储中新建并验收的三节点集群，商城验证后已停止：8 个工作负载副本为 0，保留本次新增的一笔测试订单、namespace、Service、PVC/PV 与 `retail-control`；停止证据 `course/.evidence/retail/20261212T170840798167Z-stop`。原经典存储的业务数据未迁移到新集群。恢复入口为 `python -B -m cli deploy fixed`（在 `course/src` 下运行）。
+- 已交付并验证的能力：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、CPU HPA 扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server，以及 Docker Desktop + WSL 重启恢复。部署入口已完成经典与 containerd 两种 Docker 镜像存储的部署回归。
+- 待完成或验证：T03 真实控制器与 B2 联调、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。部署回归不替代完整 `status --check`；正式实验前由 D 在统一实验环境确认平台验收结果。
+- 环境状态与复现：本机集群的启停、数据与镜像存储状态由使用者通过 CLI 核对，不作为团队共享状态登记。部署、恢复及验收入口沿 [T01](tasks/T01_实验平台需求.md) 查询。
 
-本节维护平台状态摘要；集群与商城的详细实测证据分别沿 kind 集群 skill 和 T01 部署入口查询，保存在 `course/.evidence/`，该目录不入库。基线部署与一次验收通过不代表正式对照实验完成。
+本节只维护团队交付能力、验证范围与共同待办；单次开发的验收日期、证据路径和本机运行状态写入 [开发记录](log/README.md)，正式实验结果按 [实验记录规范](experiments/README.md) 归档。基线部署与一次验收通过不代表正式对照实验完成。
