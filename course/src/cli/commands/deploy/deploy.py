@@ -79,9 +79,7 @@ def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
     info = json.loads(env.docker_run("image", "inspect", ref))[0]
     local = f"retail-course/metrics-server:{metric['version']}-{info['Id'].split(':')[1][:12]}"
     control_plane = [node["name"] for node in env.cluster_config["nodes"] if node["role"] == "control-plane"]
-    objects = manifest.documents(env.cluster.run([
-        "create", "--dry-run=client", "--validate=false", "-f", str(path), "-o", "json",
-    ]))
+    objects = env.cluster.render_manifest(path)
     for obj in objects:
         existing = env.cluster.get_optional(obj["kind"].lower(), obj["metadata"]["name"], obj["metadata"].get("namespace"))
         if existing:

@@ -60,10 +60,15 @@ def prepare(env: Environment) -> dict:
         info = _inspect(env, ref)
         require(info["Os"] == "linux" and info["Architecture"] == "amd64", "Unexpected image platform")
         prefix = (source.split("@", 1)[0] if "@" in source else source.rsplit(":", 1)[0]) + "@"
-        digest = next((value for value in info.get("RepoDigests", []) if value.startswith(prefix)), None)
-        require(digest, f"Missing registry digest for {name}")
         if old:
-            require(info["Id"] == old["imageId"], "Locked image content changed")
+            # Docker's Id may be a config digest or an index/manifest digest,
+            # depending on the image store. Only the registry reference is portable.
+            digest = old["pullRef"]
+            require(digest.startswith(prefix) and digest in info.get("RepoDigests", []),
+                    f"Locked registry digest missing or changed for {name}: {digest}")
+        else:
+            digest = next((value for value in info.get("RepoDigests", []) if value.startswith(prefix)), None)
+            require(digest, f"Missing registry digest for {name}")
         tag_source = source.rsplit("@", 1)[0] if "@" in source else source
         _, _, tag = tag_source.rpartition(":")
         require(tag and "/" not in tag, f"Image reference needs a tag: {source}")
