@@ -28,3 +28,10 @@
 
 - 报告：`T02-observe-events-report.md`（D，2026-12-13，微信发送）。
 - 字段口径：`course/docs/tasks/T02_字段字典.md`；上一阶段：`course/docs/log/20261211-B-review-fixes.md`。
+
+## 追加（2026-12-14）：A review P1——基线读取失败的场景
+
+- A 离线复现：某命名空间基线读取失败（如首次超时）时未建立基线却照常采样，下一轮把旧事件当新事件写入，且 observe 仍返回 ok=true。
+- 修复：基线建立抽为 `sampler.build_events_baseline`，按命名空间独立重试（默认 5 次、间隔 2s），两个命名空间都建立基线后才进入采样循环；重试耗尽返回 `ok=false`、`code=baseline_failed`、exit 1，明确采集失败。
+- 补采样器层回归测试（`cli/commands/observe/test_observe.py`）：首次失败恢复后旧事件不落盘且新事件只写一次、重试耗尽返回 None、两命名空间都入基线、失败命名空间独立重试。
+- 验证：141 项离线测试全绿。
