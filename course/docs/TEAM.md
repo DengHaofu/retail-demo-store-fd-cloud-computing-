@@ -75,7 +75,7 @@ T06 分工：A 负责平台与部署部分，B 负责观测与压测部分，C �
 
 命令参数、产出与退出码以[代码空间结构](../src/README.md) 第 3 节为准，本表只登记集成面；`scale` 仅在 fixed 模式、无 HPA 与控制器时可用，且不与 `deploy`、控制器并发。
 
-共用数据至少带实验编号、UTC 时间戳和服务名；实例事件另带 Pod UID。T02 维护字段字典及单位，T03/T04 维护各自生产的数据。正式实验在共享集群串行排期，开发与手动生命周期验证不得干扰正在运行的对照组。
+共用数据至少带 UTC 时间戳和服务名；实例事件另带 Pod UID。实验归属由 experiments 层的归档目录（`<experimentId>/records/`）与 `manifest.json` 表达，记录行内不写实验编号；多 run/多目录的定位、合并与归属由 experiments/分析层负责，CLI 不承担跨 run 归属。T02 维护字段字典及单位，T03/T04 维护各自生产的数据。正式实验在共享集群串行排期，开发与手动生命周期验证不得干扰正在运行的对照组。
 
 T01 商城集成入口见 [T01 的部署交付说明](tasks/T01_实验平台需求.md#最小范围与早期交付)；具体名称、资源、镜像和命令沿该入口查询，不在主线重复登记。
 
@@ -119,8 +119,8 @@ T01 商城集成入口见 [T01 的部署交付说明](tasks/T01_实验平台需�
 
 ## 平台当前状态
 
-- 已通过：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、三个 PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、两条 CPU HPA 实际扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server；2026-12-05 完整 `status --check` 8/8 一次通过（`course/.evidence/retail/20261205T064235095833Z-status-check`），Docker Desktop + WSL 重启恢复通过并按 kind skill 重校预算（`20261205T070133388890Z-status-check`）。
-- 待完成或验证：T03 真实控制器与 B2 联调、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启（当前只验证 Docker Desktop + WSL 重启）；T04 生命周期配置修正另记。部署配置分层改造后（K8s 事实回到 Kustomize、清单从渲染结果派生），`deploy fixed`、`status --check` 全链路尚未重跑，需在维护窗口补验。
-- 商城当前按用户 2026-12-05 要求停止：8 个工作负载副本为 0，业务数据已清空，namespace、Service、PVC/PV、`retail-control` 与三节点集群保留；停止证据 `course/.evidence/retail/20261205T071525654580Z-stop`。恢复入口为 `python -B -m cli deploy fixed`（在 `course/src` 下运行）。
+- 已交付并验证的能力：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、CPU HPA 扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server，以及 Docker Desktop + WSL 重启恢复。部署入口已完成经典与 containerd 两种 Docker 镜像存储的部署回归。
+- 待完成或验证：T03 真实控制器与 B2 联调、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。部署回归不替代完整 `status --check`；正式实验前由 D 在统一实验环境确认平台验收结果。
+- 环境状态与复现：本机集群的启停、数据与镜像存储状态由使用者通过 CLI 核对，不作为团队共享状态登记。部署、恢复及验收入口沿 [T01](tasks/T01_实验平台需求.md) 查询。
 
 本节维护平台状态摘要；集群与商城的详细实测证据分别沿 kind 集群 skill 和 T01 部署入口查询，保存在 `course/.evidence/`，该目录不入库。基线部署与一次验收通过不代表正式对照实验完成。

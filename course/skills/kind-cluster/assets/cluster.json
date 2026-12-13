@@ -1,6 +1,7 @@
 {
   "docker": {
     "context": "desktop-linux",
+    "platform": "linux/amd64",
     "requireDockerDesktop": true
   },
   "cluster": {

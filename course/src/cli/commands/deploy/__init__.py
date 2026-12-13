@@ -217,7 +217,8 @@ class Environment:
                 encoding="utf-8", timeout=timeout, env=dict(env or self.env),
             )
         except subprocess.TimeoutExpired as error:
-            log.write_text(f"$ {' '.join(str(a) for a in args)}\n[timeout after {timeout}s]\n", encoding="utf-8")
+            log.write_text(f"$ {' '.join(str(a) for a in args)}\n[timeout after {timeout}s]\n"
+                           f"stdout={error.stdout!r}\nstderr={error.stderr!r}\n", encoding="utf-8")
             raise DeploymentError(f"Command timed out; see {log.relative_to(REPO_ROOT)}") from error
         log.write_text("\n".join([
             f"$ {' '.join(str(a) for a in args)}", result.stdout, result.stderr, f"[exit {result.returncode}]",
@@ -342,11 +343,18 @@ class Environment:
                 "kind binary digest changed")
         workers = list(nodes or [node["name"] for node in self.cluster_config["nodes"] if node["role"] == "worker"])
         self.log(f"Importing {len(images)} images into {','.join(workers)}")
-        self.run_logged([
-            str(self.kind_binary), "load", "docker-image",
-            "--name", str(self.cluster_config["cluster"]["name"]),
-            "--nodes", ",".join(workers), *images,
-        ], timeout=float(self.cluster_config["timeouts"].get("imageLoadSeconds", 180)))
+        from lib.kubernetes.images import load_archive
+        try:
+            load_archive(
+                self.docker_run,
+                lambda *args, **kw: self.run_logged([str(self.kind_binary), *args], **kw),
+                list(images), str(self.cluster_config["cluster"]["name"]), workers,
+                timeout=float(self.cluster_config["timeouts"].get("imageLoadSeconds", 180)),
+                record=lambda facts: self.save("image-transport", facts),
+            )
+        except RuntimeError as error:
+            raise DeploymentError(str(error)) from error
+
 
     # ------------------------------------------------------------------ 操作锁与状态
     @contextmanager

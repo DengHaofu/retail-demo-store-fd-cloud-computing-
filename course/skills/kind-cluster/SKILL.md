@@ -21,7 +21,8 @@ description: 构建、复跑或核对本项目的三节点 kind 实验集群（W
 ## 前置条件
 
 - Docker Desktop 运行中（Linux 引擎、cgroup v2），context 见 `docker.context`。
-- Python 3.10+，只用标准库。
+- Python 3.10+，只用标准库。请保留完整仓库：脚本复用 `course/src/lib/kubernetes/images.py`。
+- Docker Client/Server API 均需 1.48+，CLI 支持 `docker image save --platform`；经典 overlay2 与 containerd 存储共用单平台归档导入路径，脚本不切换全局存储设置。
 - kind 二进制在 `kind.binary`，SHA256 与 `kind.sha256` 一致；节点与 helper 镜像走 DaoCloud，缺失时记录阻塞、不回退外网。
 - 内存、CPU、磁盘、端口、网段等承载能力由 `check` 逐项校验，明细见 [checks.md](references/checks.md)。
 

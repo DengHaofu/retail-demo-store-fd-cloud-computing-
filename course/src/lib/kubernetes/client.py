@@ -124,8 +124,12 @@ class Cluster:
     def render_kustomize(self, overlay: Path) -> list[Mapping]:
         """本地渲染并转成 JSON 对象流；不创建或修改集群资源，沿用 trace。"""
         text = self.run(["kustomize", str(overlay)], timeout=120)
+        return self.render_manifest("-", stdin=text)
+
+    def render_manifest(self, path: str | Path, *, stdin: str | None = None) -> list[Mapping]:
+        """将 YAML 文件或 stdin 转成对象流；仅执行客户端 dry-run。"""
         output = self.run(["create", "--dry-run=client", "--validate=false",
-                           "-f", "-", "-o", "json"], stdin=text)
+                           "-f", str(path), "-o", "json"], stdin=stdin)
         decoder = json.JSONDecoder()
         items = []
         while output.strip():

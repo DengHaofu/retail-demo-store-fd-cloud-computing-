@@ -9,6 +9,7 @@
 | 字段 | 作用 | 契约 |
 | --- | --- | --- |
 | `docker.context` | Docker context；脚本经 `DOCKER_CONTEXT` 传给 docker/kind | 外部 |
+| `docker.platform` | 节点创建前拉取镜像的锁定平台；创建后归档平台由实际目标节点架构派生 | 口径 |
 | `docker.requireDockerDesktop` | 是否强制要求 Docker Desktop 环境 | 口径 |
 | `cluster.name` | 集群名；派生 kubeconfig context、节点名与 ownership 标签 | 外部 |
 | `cluster.apiServerAddress` / `apiServerPort` | API 绑定地址与端口 | 外部 |

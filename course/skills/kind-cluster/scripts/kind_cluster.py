@@ -29,6 +29,8 @@ from pathlib import Path
 
 # course/skills/kind-cluster/scripts/ -> ROOT = course/；evidenceDir 与 stateDir 均相对它
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'src'))
+from lib.kubernetes.images import capabilities, require_archive_support, pull, load_archive
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'assets' / 'cluster.json'
 DOCKER = shutil.which('docker.exe') or shutil.which('docker')
 KIND_LABEL = 'io.x-k8s.kind.cluster'
@@ -88,9 +90,16 @@ class Context:
 
 
 def run(ctx, args, stdin=None, timeout=90, check=True):
-    p = subprocess.run([str(x) for x in args], input=stdin, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
-                       timeout=timeout, env=ctx.env)
+    try:
+        p = subprocess.run([str(x) for x in args], input=stdin, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
+                           timeout=timeout, env=ctx.env)
+    except subprocess.TimeoutExpired as error:
+        log(ctx, f'{args}: timeout after {timeout}s; stdout={error.stdout!r}; stderr={error.stderr!r}')
+        raise
+    with (ctx.evidence / 'run.log').open('a', encoding='utf-8') as evidence:
+        evidence.write(f'{args}: exit={p.returncode}\n{p.stdout}\n{p.stderr}\n')
+
     if check and p.returncode:
         raise RuntimeError(f'{args[:4]} exited {p.returncode}: {p.stderr[-2000:]} {p.stdout[-1000:]}')
     return p
@@ -230,7 +239,7 @@ def preflight(ctx):
         return checks, None
     info = json.loads(info_p.stdout)
     save(ctx, 'engine.json', {key: info.get(key) for key in
-                              ('ServerVersion', 'OperatingSystem', 'KernelVersion', 'CgroupVersion', 'NCPU', 'MemTotal')})
+                              ('ServerVersion', 'OperatingSystem', 'KernelVersion', 'CgroupVersion', 'NCPU', 'MemTotal', 'Driver', 'DriverStatus')})
     add('docker-engine', info.get('OSType') == 'linux', f"{info.get('OperatingSystem')} / {info.get('ServerVersion')}")
     if ctx.cfg['docker'].get('requireDockerDesktop'):
         add('docker-desktop', 'Docker Desktop' in (info.get('OperatingSystem') or ''),
@@ -275,6 +284,17 @@ def preflight(ctx):
         version = kind(ctx, 'version', check=False)
         add('kind-version', version.returncode == 0 and ctx.cfg['kind']['version'] in version.stdout,
             version.stdout.strip() or version.stderr[-200:])
+
+    if ctx.kind.exists():
+        try:
+            facts = capabilities(lambda *args, **kw: docker(ctx, *args, **kw).stdout,
+                                 lambda *args, **kw: kind(ctx, *args, **kw).stdout,
+                                 ctx.cfg['docker']['platform'])
+            save(ctx, 'image-transport.json', facts)
+            require_archive_support(facts)
+            add('image-archive-platform', True, facts['platform'])
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            add('image-archive-platform', False, str(error))
 
     candidates = [ipaddress.ip_network(ctx.cfg['cluster'][key], strict=False)
                   for key in ('podSubnet', 'serviceSubnet')]
@@ -349,8 +369,14 @@ def ensure_images(ctx):
         ref = ctx.cfg['images'][role]
         if docker(ctx, 'image', 'inspect', ref, check=False).returncode:
             log(ctx, f'pulling {role} image {ref}')
-            docker(ctx, 'pull', ref, timeout=ctx.cfg['timeouts']['imagePullSeconds'])
+            pull(lambda *args, **kw: docker(ctx, *args, **kw).stdout, ref,
+                 ctx.cfg['docker']['platform'], timeout=ctx.cfg['timeouts']['imagePullSeconds'],
+                 log=lambda message: log(ctx, message))
             pulled.append(ref)
+        image = json.loads(docker(ctx, 'image', 'inspect', ref).stdout)[0]
+        actual_platform = image['Os'] + '/' + image['Architecture']
+        if actual_platform != ctx.cfg['docker']['platform']:
+            raise RuntimeError(f'Image {ref} has platform {actual_platform}, expected {ctx.cfg["docker"]["platform"]}')
     save(ctx, 'images.json', [{'image': ref,
                                'repoDigests': json.loads(docker(ctx, 'image', 'inspect', ref).stdout)[0]['RepoDigests']}
                               for ref in (ctx.cfg['images']['node'], ctx.cfg['images']['helper'])])
@@ -464,9 +490,12 @@ def pod(ctx, name, command, cpu, memory, limit_memory, node):
 
 
 def load_helper_image(ctx):
-    response = kind(ctx, 'load', 'docker-image', ctx.cfg['images']['helper'], '--name', ctx.cluster,
-                    timeout=ctx.cfg['timeouts']['imageLoadSeconds'])
-    (ctx.evidence / 'image-load.log').write_text(response.stdout + response.stderr, encoding='utf-8')
+    load_archive(lambda *args, **kw: docker(ctx, *args, **kw).stdout,
+                 lambda *args, **kw: kind(ctx, *args, **kw).stdout,
+                 [ctx.cfg['images']['helper']], ctx.cluster,
+                 [node['name'] for node in ctx.nodes],
+                 timeout=ctx.cfg['timeouts']['imageLoadSeconds'],
+                 record=lambda facts: save(ctx, 'image-transport.json', facts))
 
 
 def network_test(ctx):

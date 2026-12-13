@@ -30,6 +30,10 @@
 
 `resources.yaml` 与 `lifecycle.yaml` 是预留调参槽位：业务资源规格和探针/preStop/宽限期需要改时再创建并加入 `kustomization.yaml` 的 `patches`；不提交空 patch 文件。
 
+部署镜像与 Metrics Server 通过共用单平台归档入口导入 kind；Docker API/CLI 前提和存储切换排错沿上面的 kind-cluster skill 查询。每次镜像准备记录 `image-transport*.json`；命令日志保留拉取失败与超时部分输出。既有镜像仅在所有目标工作节点标签和锁定 image ID 均匹配时跳过导入。
+
+商城镜像内容以 `images.lock.json` 的 `pullRef`（仓库名加摘要）锁定：已有锁时必须在 Docker `RepoDigests` 中精确匹配该引用，并保留原摘要，不取同仓库的另一个摘要替换。`imageId` 记录本次宿主 Docker 返回的 ID，用于本地标签与节点缓存判断，不作为跨存储驱动的内容校验依据；经典存储与 containerd 存储可能返回不同类型的 ID。节点 ID 不匹配时保守地重新导入单平台归档。
+
 ## 环境清单
 
 以下信息是实际环境的唯一入口，不在文档抄写数值：

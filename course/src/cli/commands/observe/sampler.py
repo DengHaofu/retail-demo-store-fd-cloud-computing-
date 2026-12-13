@@ -52,11 +52,26 @@ def log(message: str) -> None:
 
 # ---------------------------------------------------------------------- 采样原语
 
-def _budget(session: Session) -> dict:
+def _budget_window_validity(*, first_window: bool, usage_error: str | None,
+                            missing: int, total_nodes: int) -> dict:
+    """预算窗口有效性：首窗口无前一次采样，和 service 窗口同口径标无效。"""
+    if first_window:
+        return {"valid": False, "partial": False, "reason": FIRST_WINDOW_REASON}
+    if usage_error is not None:
+        return {"valid": False, "partial": missing > 0,
+                "reason": f"metrics-server: {usage_error}"}
+    if missing:
+        return {"valid": False, "partial": True,
+                "reason": f"metrics-server: usage missing for {missing}/{total_nodes} nodes"}
+    return {"valid": True, "partial": False, "reason": None}
+
+
+def _budget(session: Session, *, first_window: bool = False) -> dict:
     """节点 Allocatable / 已分配 / 余量与配额用量；Pending Pod 及原因。
 
-    有效性：任一节点缺 metrics-server usage（usage 为 null）记 partial=true
-    且 valid=false——余量可算但实测缺失，不能当成完整窗口。
+    有效性：首窗口没有前一次采样，整窗标无效；任一节点缺 metrics-server
+    usage（usage 为 null）记 partial=true 且 valid=false——余量可算但实测
+    缺失，不能当成完整窗口。
     """
     nodes = session.cluster.nodes()
     pods = session.cluster.get("pods", all_namespaces=True)["items"]
@@ -110,16 +125,10 @@ def _budget(session: Session) -> dict:
                             "namespace": pod["metadata"]["namespace"],
                             "reason": "Unschedulable",
                             "message": str(unschedulable.get("message", ""))[:300]})
-    if usage_error is not None:
-        reason = f"metrics-server: {usage_error}"
-        missing = len(rows)
-    else:
-        reason = (f"metrics-server: usage missing for {missing}/{len(rows)} nodes"
-                  if missing else None)
     return {"nodes": rows, "quota": quota, "pending": pending,
-            "windowValidity": {"valid": missing == 0 and usage_error is None,
-                               "partial": missing > 0,
-                               "reason": reason}}
+            "windowValidity": _budget_window_validity(
+                first_window=first_window, usage_error=usage_error,
+                missing=missing, total_nodes=len(rows))}
 
 
 def _controller_log_text(session: Session, *, since_iso: str) -> str:
@@ -333,7 +342,7 @@ def run(*, records_dir: Path, duration: int | None = None) -> int:
             record["mode"] = mode
             append_jsonl(cluster_path, record)
 
-        budget = _budget(session)
+        budget = _budget(session, first_window=first_window)
         validity = budget.pop("windowValidity")
         append_jsonl(cluster_path, {"record": "cluster", "kind": "budget", "ts": ts,
                                     "window": {"start": window_start, "end": window_end,
