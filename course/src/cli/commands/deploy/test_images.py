@@ -1,4 +1,4 @@
-"""Image skip decisions must match every target worker and locked image ID."""
+"""Image skip decisions must match the digest-derived tag on every target worker."""
 import json
 import unittest
 import tempfile

@@ -111,4 +111,4 @@
 
 ## 7. 生成物
 
-`retail/images.lock.json` 由 `cli.commands.deploy.images.prepare()` 在每次 deploy 时重写，记录 `pullRef`（registry 清单摘要）与由它派生的 `localRef`；不记录宿主 Docker 的 `Id`，因为它随存储驱动变化（overlay2 为 config digest、containerd 为 index digest），会让同一套镜像在不同机器上得到不同身份。它不参与手写配置，也不要手工编辑。`local.json` 指向的证据目录（`course/.evidence/retail/`）只存运行证据，不入库。
+`retail/images.lock.json` 由 `cli.commands.deploy.images.prepare()` 在部署时生成，记录 `pullRef` 与由它派生的 `localRef`。部署身份不依赖宿主 Docker 的 `Id`。不要手工编辑镜像锁。镜像存储要求与缓存判断见[商城部署](retail/README.md)。`local.json` 指向的证据目录（`course/.evidence/retail/`）只存运行证据，不入库。

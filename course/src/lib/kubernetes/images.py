@@ -10,6 +10,15 @@ import tempfile
 from pathlib import Path
 
 
+def require_containerd(driver_status: object) -> None:
+    """Check Docker Desktop's image store, not the runtime inside kind nodes."""
+    if not isinstance(driver_status, list) or ['driver-type', 'io.containerd.snapshotter.v1'] not in driver_status:
+        raise RuntimeError(
+            'Docker Desktop containerd image store required. Enable it in Docker Desktop '
+            'and verify docker info DriverStatus contains driver-type=io.containerd.snapshotter.v1.'
+        )
+
+
 def capabilities(docker, kind, platform: str) -> dict:
     version = json.loads(docker('version', '--format', '{{json .}}'))
     info = json.loads(docker('info', '--format', '{{json .}}'))
@@ -68,6 +77,7 @@ def load_archive(docker, kind, images: list[str], cluster: str, nodes: list[str]
     platform = node_platform(docker, nodes)
     facts = capabilities(docker, kind, platform)
     record(facts)
+    require_containerd(facts['driverStatus'])
     require_archive_support(facts)
     # Docker save validates that all content for this platform exists locally.
     # A normal save can retain an index with absent platform/attestation blobs.

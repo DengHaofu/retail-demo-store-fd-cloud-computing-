@@ -1,10 +1,9 @@
 """声明式部署入口：首次安装、已有环境恢复或切换模式。"""
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 
-from lib.config import load, sha256_file
+from lib.config import load
 from lib.kubernetes import effective_requests, quantity
 
 from . import OWNER, Environment, command_run, manifest_sha256, mode_name, require
@@ -71,13 +70,9 @@ def preflight(env: Environment, items: Sequence[Mapping]) -> dict:
 
 def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
     """确保 Metrics Server、控制预留、控制配额与 T03 所需的 SA/RBAC 存在。"""
-    images.prepare_metrics(env)
+    local = images.prepare_metrics(env)["localRef"]
     metric = env.metrics_config
     path = env.resolve(metric["manifest"])
-    require(sha256_file(path) == metric["manifestSha256"], "Metrics manifest digest changed")
-    ref = str(metric["image"])
-    info = json.loads(env.docker_run("image", "inspect", ref))[0]
-    local = f"retail-course/metrics-server:{metric['version']}-{info['Id'].split(':')[1][:12]}"
     control_plane = [node["name"] for node in env.cluster_config["nodes"] if node["role"] == "control-plane"]
     objects = env.cluster.render_manifest(path)
     for obj in objects:

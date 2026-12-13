@@ -17,6 +17,7 @@ from pathlib import Path
 from lib.config import (canonical_json, load, params_sha256, require_keys,
                         require_mapping, sha256_bytes, sha256_file)
 from lib.kubernetes import KubernetesError, quantity
+from lib.kubernetes.images import require_containerd
 from cli.services import ServiceError
 from cli.services.settings import ProjectSettings, REPO_ROOT, COURSE_ROOT, SRC_ROOT
 from cli.services.runtime import build_cluster
@@ -52,6 +53,13 @@ def command_run(command: str, function):
     """构造 Environment 并执行；最终结果与失败都写规范 result.json。"""
     env = Environment(command)
     try:
+        # Check before taking the Lease. Keep diagnostics and shutdown available on old installations.
+        if command not in ("status", "stop"):
+            driver_status = env.docker_run("info", "--format", "{{json .DriverStatus}}")
+            try:
+                require_containerd(json.loads(driver_status))
+            except (ValueError, RuntimeError) as error:
+                raise DeploymentError(str(error)) from error
         result = function(env)
         if isinstance(result, dict):
             if "evidence" not in result:

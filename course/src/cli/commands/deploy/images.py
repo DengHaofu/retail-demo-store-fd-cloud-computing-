@@ -115,12 +115,10 @@ def prepare_metrics(env: Environment) -> dict:
         _pull(env, ref)
     info = _inspect(env, ref)
     require(info["Os"] == "linux" and info["Architecture"] == "amd64", "Metrics image platform mismatch")
-    # 与业务镜像同口径：本地标签由 registry 清单摘要派生，不用存储相关的 Id。
-    digest = next((value for value in info.get("RepoDigests", [])
-                   if value.split("@", 1)[0] == ref.split("@", 1)[0]), None)
-    require(digest, f"Missing registry digest for metrics-server: {ref}")
-    local = f"retail-course/metrics-server:{metric['version']}-{digest.rsplit(':', 1)[1][:12]}"
+    require(ref in (info.get("RepoDigests") or []),
+            f"Locked registry digest missing or changed for metrics-server: {ref}")
+    local = f"retail-course/metrics-server:{metric['version']}-{ref.rsplit(':', 1)[1][:12]}"
     env.docker_run("tag", ref, local)
     control_plane = [node["name"] for node in env.cluster_config["nodes"] if node["role"] == "control-plane"]
     env.kind_load([local], nodes=control_plane)
-    return env.save("lab-image", {"pullRef": digest, "localRef": local})  # type: ignore[return-value]
+    return env.save("lab-image", {"pullRef": ref, "localRef": local})  # type: ignore[return-value]
