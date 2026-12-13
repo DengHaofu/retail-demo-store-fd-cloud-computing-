@@ -179,6 +179,17 @@ def run(*, records_dir: Path, duration: int | None = None) -> int:
     first_window = True
     samples = 0
 
+    # 启动基线：把已存在的历史事件标记为已见，只记录本次运行期间产生的事件
+    baseline = 0
+    for namespace in (session.namespace, session.control_ns):
+        try:
+            existing = session.cluster.get("events", namespace=namespace)["items"]
+        except KubernetesError:
+            continue
+        baseline += event_rules.prefill_seen(existing, namespace=namespace,
+                                             seen=seen_events)
+    log(f"observe events baseline: {baseline} historical events marked seen")
+
     while not stop.flag.is_set():
         tick_start = time.monotonic()
         window_start = last_tick
@@ -330,18 +341,14 @@ def run(*, records_dir: Path, duration: int | None = None) -> int:
                                                **validity},
                                     **budget})
 
-        # k8s 事件归一（新业务命名空间 + 控制命名空间）
+        # k8s 事件归一（新业务命名空间 + 控制命名空间；历史事件已被启动基线排除）
         for namespace in (session.namespace, session.control_ns):
             try:
                 k8s_events = session.cluster.get("events", namespace=namespace)["items"]
             except KubernetesError:
                 continue
-            for event in k8s_events:
-                metadata = event.get("metadata", {})
-                key = (namespace, metadata.get("uid"), metadata.get("resourceVersion"))
-                if key in seen_events:
-                    continue
-                seen_events.add(key)
+            for event in event_rules.select_new_events(k8s_events, namespace=namespace,
+                                                       seen=seen_events):
                 normalized = event_rules.normalize_k8s_event(event, services=services)
                 if normalized:
                     normalized["namespace"] = namespace

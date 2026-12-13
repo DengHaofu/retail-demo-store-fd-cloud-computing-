@@ -33,6 +33,39 @@ _SINCE = re.compile(r"^(\d+)([smh])$")
 _HPA_NEW_SIZE = re.compile(r"New size:\s*(\d+)")
 
 
+def dedup_key(namespace: str, event: Mapping[str, object]) -> tuple:
+    """k8s 事件的去重键：命名空间 + uid + resourceVersion。"""
+    metadata = event.get("metadata") or {}
+    return (namespace, metadata.get("uid"), metadata.get("resourceVersion"))
+
+
+def prefill_seen(items: Sequence[Mapping[str, object]], *, namespace: str,
+                 seen: set) -> int:
+    """启动基线：把已存在的历史事件标记为已见（不写记录），返回标记数。
+
+    observe 启动时调用一次，保证只有本次运行期间产生的事件进入记录；
+    历史事件（上次部署、上次 HPA 测试残留等）不写入 events.jsonl。
+    """
+    count = 0
+    for event in items:
+        seen.add(dedup_key(namespace, event))
+        count += 1
+    return count
+
+
+def select_new_events(items: Sequence[Mapping[str, object]], *, namespace: str,
+                      seen: set) -> list[Mapping[str, object]]:
+    """返回尚未见过的事件并把其键记入 seen；同一事件多次采样只返回一次。"""
+    fresh = []
+    for event in items:
+        key = dedup_key(namespace, event)
+        if key in seen:
+            continue
+        seen.add(key)
+        fresh.append(event)
+    return fresh
+
+
 def parse_since(value: str) -> timedelta:
     """解析 `--since` 时段：300s / 10m / 2h。"""
     match = _SINCE.match(value.strip())
