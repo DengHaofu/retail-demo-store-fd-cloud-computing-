@@ -22,7 +22,7 @@ CLI 只提供可组合的命令，不判断实验该怎么跑；批量评测是 
 | `lib/` | 共用技术能力，宿主与集群通用 | 被导入 | 只用标准库 | `kubernetes`/`config`/`storage`/`metrics` 已实现；`incluster` 待 C |
 | `cli/` | 命令行入口：部署、伸缩、观测、查询、压测 | `python -m cli` | `lib` | `deploy` 系列已实现；`query`/`observe`/`load` 已实现（B） |
 | `autoscaler/` | `deploy autoscaler` 的集群内控制器 | `main.py` | `core`/`ports`，`adapters` 接 `lib` | 骨架 |
-| `experiments/` | 批量评测编排与归档 | `python -m experiments` | `lib` + subprocess 调 `cli` | 骨架 |
+| `experiments/` | 批量评测编排与归档 | `python -m experiments` | `lib` + subprocess 调 `cli` | 已实现（图表需可选依赖） |
 
 ```text
 course/src/
@@ -241,17 +241,18 @@ autoscaler/
 
 ```text
 experiments/
-├─ __main__.py   入口：python -m experiments
+├─ __main__.py   入口：python -m experiments（run / analyze / continuity）
 ├─ batch.py      矩阵、调用、重跑
 ├─ manifest.py   实验身份与文件清单
 ├─ continuity/   扩容接流与缩容退出验证
-└─ analysis/     关联、统计、绘图
+└─ analysis/     关联、统计、绘图（plots.py 需可选依赖 matplotlib）
 ```
 
 - **只经命令行**：每条实验 = 一条 `python -m cli ...` 子进程；参数、退出码、证据路径都从 JSON 读，不解析日志。评测层不直连集群、不改副本，需要观测就用 `cli query` / `cli events`。
 - **编排归它**：跑几组、什么顺序、失败重试与跳过、产物归档都在这一层；`cli` 不知道实验、矩阵和重跑的存在。
-- **清单**：`manifest.json` 记录实验身份（编号、模式、版本、镜像摘要、`paramsSha256`、`manifestSha256`、负载参数、节点预算、压测位置）与文件清单，是回溯入口；三组对照的一致性检查以这些字段为输入。`manifestSha256` 已覆盖探针、preStop、宽限期等生命周期配置，不单列摘要。
+- **清单**：`manifest.json` 记录实验身份（编号、模式、版本、镜像摘要、`paramsSha256`、`manifestSha256`、负载参数、节点预算、压测位置）与文件清单，是回溯入口；三组对照的一致性检查以这些字段为输入。`manifestSha256` 已覆盖探针、preStop、宽限期等生命周期配置，不单列摘要。字段分两类：条件字段（`version`/`imageDigest`/`loadParams`/`nodeBudget`/`loadLocation`）三组必须逐项一致，策略字段（`mode`/`paramsSha256`/`manifestSha256`）按对照设计不同。
 - **分析与连续性**：`continuity/` 做扩容接流与缩容退出验证，有两种形态——独立触发（fixed 模式下经 `cli scale` 制造一次副本增减，`observe` 记录事件）和并入自研控制器正式运行（只观察，触发来自控制器）。不做逐请求分析，只按窗口与触发时刻归因。
+- **图表是可选依赖**：`analysis.summarize` 默认导出 `summary.json` 与 CSV；PNG 需要 matplotlib，缺失时自动跳过（`analyze` 结果里 `figuresSkipped=true`），基础运行仍只用标准库。`--no-plots` 可显式关闭绘图。
 - **归档**：正式归档的 `meta.md`、结果与图放 `course/docs/experiments/<id>/`，原始数据不入库。
 
 ## 6. 跨包约定：记录与产物
@@ -312,7 +313,7 @@ experiments/
 | `cli/commands/observe` | 已实现 | 前台采样写 cluster/events 记录，收尾导出 summary.json |
 | `cli/commands/load` | 已实现 | 计划驱动的分阶段负载（集群内 Node 执行器），写 load.jsonl 与 load-summary.json |
 | `autoscaler` | 骨架 | 包已按集群内形态建立；决策、循环、适配器、`/status` 待实现 |
-| `experiments` | 骨架 | 入口与 batch/manifest/continuity/analysis 接口已建；实现待补 |
+| `experiments` | 已实现 | `run` / `analyze` / `continuity` 可用；`run` 按矩阵串行调 CLI 并写 manifest，`analyze` 导出 summary、CSV 与 PNG（PNG 需可选依赖 matplotlib，缺失时自动只出 CSV） |
 
 ### B. 起步命令
 
@@ -334,7 +335,10 @@ python -B -m cli deploy autoscaler
 python -B -m cli stop
 python -B -m cli observe --records-dir ../.evidence/experiments/E01/records --duration 300
 python -B -m cli load run --plan plans/smoke.json --records-dir ../.evidence/experiments/E01/records
-python -B -m experiments run --matrix plans/modes.json
+python -B -m experiments run --matrix plans/modes.json --output-dir ../.evidence/experiments/E01
+python -B -m experiments analyze --records-dir ../.evidence/experiments/E01/records --output-dir ../.evidence/experiments/E01/analysis
+python -B -m experiments analyze --records-dir <目录> --output-dir <目录> --no-plots
+python -B -m experiments continuity --experiment-id E01 --service carts --replicas 2 --records-dir ../.evidence/experiments/E01/records
 ```
 
 离线测试（在 `course/src` 下运行，发现与放置规则见硬约束 8）：
