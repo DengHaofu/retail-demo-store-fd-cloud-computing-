@@ -30,7 +30,7 @@ from pathlib import Path
 # course/skills/kind-cluster/scripts/ -> ROOT = course/；evidenceDir 与 stateDir 均相对它
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
-from lib.kubernetes.images import capabilities, require_archive_support, pull, load_archive
+from lib.kubernetes.images import capabilities, require_archive_support, require_containerd, pull, load_archive
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'assets' / 'cluster.json'
 DOCKER = shutil.which('docker.exe') or shutil.which('docker')
 KIND_LABEL = 'io.x-k8s.kind.cluster'
@@ -241,6 +241,11 @@ def preflight(ctx):
     save(ctx, 'engine.json', {key: info.get(key) for key in
                               ('ServerVersion', 'OperatingSystem', 'KernelVersion', 'CgroupVersion', 'NCPU', 'MemTotal', 'Driver', 'DriverStatus')})
     add('docker-engine', info.get('OSType') == 'linux', f"{info.get('OperatingSystem')} / {info.get('ServerVersion')}")
+    try:
+        require_containerd(info.get('DriverStatus'))
+        add('docker-image-store', True, 'containerd')
+    except RuntimeError as error:
+        add('docker-image-store', False, str(error))
     if ctx.cfg['docker'].get('requireDockerDesktop'):
         add('docker-desktop', 'Docker Desktop' in (info.get('OperatingSystem') or ''),
             info.get('OperatingSystem') or 'unknown')
@@ -714,6 +719,7 @@ def correct_existing(ctx):
     marker = ctx.state / 'private' / 'owned'
     if not marker.exists():
         raise RuntimeError('ownership marker missing; refusing to correct a cluster this tool did not create')
+    require_containerd(json.loads(docker(ctx, 'info', '--format', '{{json .DriverStatus}}').stdout))
     containers = json.loads(docker(ctx, 'inspect', *[n['name'] for n in ctx.nodes]).stdout)
     for container in containers:
         labels = (container.get('Config') or {}).get('Labels') or {}

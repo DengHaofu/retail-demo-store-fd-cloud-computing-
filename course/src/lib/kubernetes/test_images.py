@@ -1,15 +1,18 @@
 """Offline regression tests for Docker's partial multi-platform image store."""
+import hashlib
+import io
 import json
+import tarfile
 import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from .images import load_archive, pull, node_platform, require_archive_support
+from .images import load_archive, pull, node_platform, require_archive_support, require_containerd
 
 
 class ImageTransportTests(unittest.TestCase):
-    def runners(self, *, api='1.48', save_error=None, load_error=None, driver='overlay2'):
+    def runners(self, *, api='1.48', save_error=None, load_error=None, driver='overlayfs'):
         self.archive = None
 
         def docker(*args, **kwargs):
@@ -18,7 +21,10 @@ class ImageTransportTests(unittest.TestCase):
             if args[0] == 'version':
                 return json.dumps({side: {'ApiVersion': api} for side in ('Client', 'Server')})
             if args[0] == 'info':
-                return json.dumps({'Driver': driver, 'DriverStatus': [['driver-type', 'io.containerd.snapshotter.v1']]})
+                status = [['Backing Filesystem', 'extfs']]
+                if driver == 'overlayfs':
+                    status.append(['driver-type', 'io.containerd.snapshotter.v1'])
+                return json.dumps({'Driver': driver, 'DriverStatus': status})
             if args[:2] == ('context', 'show'):
                 return 'desktop-linux'
             if args == ('image', 'save', '--help'):
@@ -26,7 +32,12 @@ class ImageTransportTests(unittest.TestCase):
             if args[:2] == ('image', 'save'):
                 self.assertEqual(args[2:4], ('--platform', 'linux/amd64'))
                 self.archive = Path(args[5])
-                self.archive.write_bytes(b'platform archive')
+                with tarfile.open(self.archive, 'w') as bundle:
+                    for name, data in [('manifest.json', b'[{"Config":"config","RepoTags":["app:locked"]}]'),
+                                       ('config', b'platform config')]:
+                        member = tarfile.TarInfo(name)
+                        member.size = len(data)
+                        bundle.addfile(member, io.BytesIO(data))
                 if save_error:
                     raise RuntimeError(save_error)
                 return ''
@@ -45,16 +56,27 @@ class ImageTransportTests(unittest.TestCase):
 
     def load(self, docker, kind):
         record = Mock()
-        load_archive(docker, kind, ['app:locked'], 'test', ['worker', 'worker2'],
-                     timeout=180, record=record)
+        configs = load_archive(docker, kind, ['app:locked'], 'test', ['worker', 'worker2'],
+                               timeout=180, record=record)
+        self.assertEqual(configs, {'app:locked': 'sha256:' + hashlib.sha256(b'platform config').hexdigest()})
         return record.call_args.args[0]
 
-    def test_both_stores_use_single_platform_archive_and_cleanup(self):
-        for driver in ('overlay2', 'overlayfs'):
-            with self.subTest(driver=driver):
-                facts = self.load(*self.runners(driver=driver))
-                self.assertEqual(facts['storageDriver'], driver)
-                self.assertFalse(self.archive.parent.exists())
+    def test_containerd_uses_single_platform_archive_and_cleanup(self):
+        facts = self.load(*self.runners())
+        self.assertEqual(facts['storageDriver'], 'overlayfs')
+        self.assertFalse(self.archive.parent.exists())
+
+    def test_classic_store_fails_before_export_or_import(self):
+        docker, kind = self.runners(driver='overlay2')
+        with self.assertRaisesRegex(RuntimeError, 'containerd image store required'):
+            self.load(docker, kind)
+        self.assertIsNone(self.archive)
+        kind.assert_called_once_with('version')
+
+    def test_unrecognized_driver_status_is_rejected(self):
+        for status in (None, [], [['driver-type', 'other']], [['other', 'io.containerd.snapshotter.v1']]):
+            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, 'containerd'):
+                require_containerd(status)
 
     def test_old_api_fails_before_export_or_import(self):
         docker, kind = self.runners(api='1.47')

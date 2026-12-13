@@ -4,7 +4,8 @@
 
 ## 起点与边界
 
-- 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎运行中、`python -B -m cli status` 能读到已保留的三节点 kind 集群；`kubectl` 与 Kustomize 可用。
+- 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎已启用 containerd 镜像存储、`python -B -m cli status` 能读到已保留的三节点 kind 集群，`kubectl` 与 Kustomize 可用。
+- `deploy`、`status --check`、`scale` 和 `restore` 在获取操作锁前检查宿主镜像存储。检查失败时可用普通 `status` 排查或用 `stop` 停止商城。存储切换注意事项见 [kind-cluster 前置条件](../../skills/kind-cluster/SKILL.md#前置条件)。
 - 集群本身的创建、预算校正与清理不在本目录，沿 [kind-cluster skill](../../skills/kind-cluster/SKILL.md) 执行。
 - **Docker Desktop 重启后先重校预算**：虚拟机 Capacity 可能变化，旧 `systemReserved` 会让 Allocatable 漂移；运行 `kind_cluster.py correct`，不要重建集群，也不要放宽平台校验。
 - 本目录只维护商城对象：官方清单、上游锁、Kustomize 覆盖与镜像锁；部署总入口是 [`../index.json`](../index.json)，分层原则见 [`../README.md`](../README.md)。实验台组件与参数在 [`../lab/`](../lab/README.md)，三种模式的策略在 `../control/`；集群规格与 kind/Kubernetes 版本由 `cluster.json` 唯一登记。
@@ -23,16 +24,20 @@
 | `overlays/local/app-config.yaml` | 应用配置：Catalog 内存、Orders 内存消息、Carts 建表开关、UI Service |
 | `overlays/local/backends.yaml` | DynamoDB Local、Redis、PostgreSQL 的副本策略、资源与 PVC 挂载 |
 | `overlays/local/remove-unused.yaml` | 删除 MySQL、RabbitMQ 相关对象 |
-| `images.lock.json` | 拉取结果：digest、image ID、导入 kind 的本地引用（生成物） |
+| `images.lock.json` | 按容器名排序的源引用、仓库摘要、本地标签和单平台配置摘要（生成物） |
 | [`../index.json`](../index.json) | 指针：集群、base、覆盖、上游锁、镜像锁、实验台、模式 |
 
 节点资源和 kind 版本沿用集群配置。候选伸缩服务需 S0 确认，尚未冻结。2026-12-04 用户已确认进入商城部署阶段，并明确允许：DaoCloud 拒绝 Catalog 后，本次可从官方仓库拉取业务镜像、DynamoDB Local、源码构建基础镜像与依赖；Redis/PostgreSQL 优先 DaoCloud。该授权不改变集群镜像与 kind 下载约定。脚本只访问渲染清单中的镜像源，临时失败仅重试同一源，不自动回退。
 
 `resources.yaml` 与 `lifecycle.yaml` 是预留调参槽位：业务资源规格和探针/preStop/宽限期需要改时再创建并加入 `kustomization.yaml` 的 `patches`；不提交空 patch 文件。
 
-部署镜像与 Metrics Server 通过共用单平台归档入口导入 kind；Docker API/CLI 前提和存储切换排错沿上面的 kind-cluster skill 查询。每次镜像准备记录 `image-transport*.json`；命令日志保留拉取失败与超时部分输出。既有镜像仅在所有目标工作节点标签和锁定 image ID 均匹配时跳过导入。
+商城与 Metrics Server 通过同一单平台归档入口导入 kind。每次镜像准备记录 `image-transport*.json`。命令日志保留拉取失败与超时部分输出。
 
-商城镜像内容以 `images.lock.json` 的 `pullRef`（仓库名加摘要）锁定：已有锁时必须在 Docker `RepoDigests` 中精确匹配该引用，并保留原摘要，不取同仓库的另一个摘要替换。`imageId` 记录本次宿主 Docker 返回的 ID，用于本地标签与节点缓存判断，不作为跨存储驱动的内容校验依据；经典存储与 containerd 存储可能返回不同类型的 ID。节点 ID 不匹配时保守地重新导入单平台归档。
+商城镜像的 `pullRef` 和 Metrics Server 的 `metrics.json.image` 都须在 Docker `RepoDigests` 中精确匹配完整仓库名与摘要。`localRef` 由该摘要派生。Metrics Server 部署清单直接使用导入控制平面的标签。
+
+商城的 `sourceRef` 须与 Kustomize 渲染结果完全一致。变更源仓库、标签或指定摘要时，先在独立检出中移除待更新的锁条目，再运行 `deploy fixed` 重新生成，审查差异后与源清单一起提交。请保留其他条目，避免重新解析无关的可变标签。
+
+`configDigest` 取自 Docker 导出的 linux/amd64 镜像配置。两个 worker 的 CRI 标签和配置摘要都匹配时才跳过商城导入。导入后再次核验，部署验收还核对工作负载模板、Pod 标签和运行中的镜像 ID。缺少配置摘要的旧锁会在首次成功导入后升级。Git 按 LF 检出两个受 SHA256 保护的上游清单及镜像锁，请勿通过忽略换行差异绕过校验。
 
 ## 环境清单
 
