@@ -1,0 +1,4 @@
+# Byte-verified upstream manifests and the generated image lock.
+retail/base/kubernetes.yaml text eol=lf
+lab/metrics-server.yaml text eol=lf
+retail/images.lock.json text eol=lf

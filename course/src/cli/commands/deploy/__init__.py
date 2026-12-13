@@ -65,13 +65,13 @@ def command_run(command: str, function):
             if "evidence" not in result:
                 result["evidence"] = env.evidence_rel()
             if "version" not in result:
-                try:
-                    info = env.version_info()
-                except Exception:
-                    pass
-                else:
-                    result.setdefault("version", info["version"])
-                    result.setdefault("digest", info["digest"])
+                # A checkout may have changed since deployment. Report only recorded identity.
+                recorded = result["recordedState"] if "recordedState" in result else env.state()
+                mode = result.get("finalState", {}).get("mode", result.get("mode"))
+                if mode is None or recorded.get("mode") == mode:
+                    for field in ("version", "digest", "paramsSha256", "manifestSha256"):
+                        if field in recorded:
+                            result.setdefault(field, recorded[field])
             env.save_result(result)
         return result
     except Exception as error:
@@ -351,7 +351,7 @@ class Environment:
                     process.kill()
                     process.wait()
 
-    def kind_load(self, images: Sequence[str], nodes: Sequence[str] | None = None) -> None:
+    def kind_load(self, images: Sequence[str], nodes: Sequence[str] | None = None) -> dict[str, str]:
         require(self.kind_binary.is_file(), f"kind binary missing: {self.kind_binary}")
         require(sha256_file(self.kind_binary) == self.cluster_config["kind"]["sha256"],
                 "kind binary digest changed")
@@ -359,7 +359,7 @@ class Environment:
         self.log(f"Importing {len(images)} images into {','.join(workers)}")
         from lib.kubernetes.images import load_archive
         try:
-            load_archive(
+            return load_archive(
                 self.docker_run,
                 lambda *args, **kw: self.run_logged([str(self.kind_binary), *args], **kw),
                 list(images), str(self.cluster_config["cluster"]["name"]), workers,

@@ -4,8 +4,10 @@ Runners return stdout and raise on nonzero exit; callers retain command evidence
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -72,8 +74,24 @@ def node_platform(docker, nodes: list[str]) -> str:
     return platforms.pop()
 
 
+def archive_config_digests(archive: Path) -> dict[str, str]:
+    """Hash platform configs directly. CRI image IDs identify these bytes, not the registry index."""
+    result = {}
+    try:
+        with tarfile.open(archive, 'r:') as bundle:
+            for image in json.load(bundle.extractfile('manifest.json')):
+                config = bundle.extractfile(image['Config']).read()
+                digest = 'sha256:' + hashlib.sha256(config).hexdigest()
+                for tag in image.get('RepoTags') or []:
+                    if result.setdefault(tag, digest) != digest:
+                        raise RuntimeError(f'Ambiguous platform config for {tag}')
+    except (KeyError, ValueError, OSError, tarfile.TarError) as error:
+        raise RuntimeError(f'Cannot read image archive configs: {error}') from error
+    return result
+
+
 def load_archive(docker, kind, images: list[str], cluster: str, nodes: list[str],
-                 *, timeout: float, record) -> None:
+                 *, timeout: float, record) -> dict[str, str]:
     platform = node_platform(docker, nodes)
     facts = capabilities(docker, kind, platform)
     record(facts)
@@ -88,5 +106,7 @@ def load_archive(docker, kind, images: list[str], cluster: str, nodes: list[str]
                    *images, timeout=timeout)
         except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f'Cannot export local image content for {platform}: {error}') from error
+        configs = archive_config_digests(archive)
         kind('load', 'image-archive', str(archive), '--name', cluster,
              '--nodes', ','.join(nodes), timeout=timeout)
+        return configs

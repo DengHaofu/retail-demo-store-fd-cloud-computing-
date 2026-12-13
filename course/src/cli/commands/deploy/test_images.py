@@ -6,7 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from .images import _node_images_ready, prepare
+from cli.services.settings import ProjectSettings
+
+from .images import _node_images_ready, prepare, verify_running_images
 from . import DeploymentError
 
 
@@ -14,7 +16,8 @@ class PrepareImageTests(unittest.TestCase):
     source = 'registry.example/app:1'
     digest = 'registry.example/app@sha256:locked'
 
-    def run_prepare(self, image_id, digests, *, old=True, present=True, platform='amd64'):
+    def run_prepare(self, image_id, digests, *, old=True, present=True, platform='amd64',
+                    source=None, after=True, previous=None):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -22,14 +25,15 @@ class PrepareImageTests(unittest.TestCase):
         binary.write_bytes(b'kind')
         lock = root / 'images.json'
         if old:
-            lock.write_text(json.dumps({'images': [{'name': 'app', 'pullRef': self.digest,
+            lock.write_text(json.dumps({'images': [previous or {'name': 'app', 'pullRef': self.digest,
                 'imageId': 'sha256:config', 'localRef': 'retail-course/app:1-config'}]}))
         env = SimpleNamespace(kind_binary=binary, image_lock_path=lock,
             cluster_config={'kind': {'sha256': 'binary'}, 'docker': {'platform': 'linux/amd64'}},
-            container_images=[{'name': 'app', 'image': self.source}],
+            container_images=[{'name': 'app', 'image': source or self.source}],
             docker_run=Mock(), run_logged=Mock(), log=Mock(), kind_load=Mock(),
             save=Mock(side_effect=lambda name, value: value))
         self.env = env
+        env.kind_load.return_value = {'retail-course/app:1-locked': 'sha256:' + 'a' * 64}
         with patch('cli.commands.deploy.images.sha256_file', return_value='binary'), \
              patch('cli.commands.deploy.images.capabilities', return_value={}), \
              patch('cli.commands.deploy.images.require_archive_support'), \
@@ -37,7 +41,7 @@ class PrepareImageTests(unittest.TestCase):
              patch('cli.commands.deploy.images._pull') as pull_mock, \
              patch('cli.commands.deploy.images._inspect', return_value={
                  'Id': image_id, 'Os': 'linux', 'Architecture': platform, 'RepoDigests': digests}), \
-             patch('cli.commands.deploy.images._node_images_ready', return_value=False):
+             patch('cli.commands.deploy.images._node_images_ready', side_effect=[False, after]):
             result = prepare(env)
             if not present:
                 pull_mock.assert_called_once_with(env, self.digest if old else self.source)
@@ -54,6 +58,52 @@ class PrepareImageTests(unittest.TestCase):
                 # 锁文件不再记录存储相关的 Id，标签由清单摘要派生。
                 self.assertNotIn('imageId', result)
                 self.assertEqual(result['localRef'], 'retail-course/app:1-locked')
+                self.assertEqual(result['sourceRef'], self.source)
+                self.assertEqual(result['configDigest'], 'sha256:' + 'a' * 64)
+
+    def test_source_drift_rejected_before_tag_or_import(self):
+        for source in ('registry.example/app:2', 'registry.example/app:1@sha256:other',
+                       'elsewhere/app:1'):
+            with self.subTest(source=source), self.assertRaises(DeploymentError):
+                self.run_prepare('sha256:id', [self.digest], source=source)
+            self.env.docker_run.assert_not_called()
+            self.env.kind_load.assert_not_called()
+
+    def test_failed_import_verification_preserves_previous_lock(self):
+        with self.assertRaisesRegex(DeploymentError, 'after import'):
+            self.run_prepare('sha256:id', [self.digest], after=False)
+        self.assertIn('imageId', json.loads(self.env.image_lock_path.read_text())['images'][0])
+
+    def test_current_lock_rejects_relabel_and_wrong_archive_config(self):
+        current = self.run_prepare('sha256:index', [self.digest])
+        with self.assertRaisesRegex(DeploymentError, 'source changed'):
+            self.run_prepare('sha256:index', [self.digest], source='registry.example/app:2', previous=current)
+        self.env.docker_run.assert_not_called()
+        self.env.kind_load.assert_not_called()
+        current['configDigest'] = 'sha256:' + 'b' * 64
+        with self.assertRaisesRegex(DeploymentError, 'Archive config digest'):
+            self.run_prepare('sha256:index', [self.digest], previous=current)
+        self.assertEqual(json.loads(self.env.image_lock_path.read_bytes())['images'], [current])
+
+    def test_reordered_manifest_does_not_rewrite_lock_or_reimport(self):
+        settings = ProjectSettings()
+        lock = settings.image_lock_path
+        expected = json.loads(lock.read_bytes())['images']
+        self.assertEqual([i['name'] for i in expected], sorted(i['name'] for i in expected))
+        env = Mock(kind_binary=lock, image_lock_path=lock, cluster_config={
+            'kind': {'sha256': 'binary'}, 'docker': {'platform': 'linux/amd64'}})
+        env.container_images = [{'name': i['name'], 'image': i['sourceRef']} for i in reversed(expected)]
+        env.save.side_effect = lambda name, value: value
+        with patch('cli.commands.deploy.images.sha256_file', return_value='binary'), \
+             patch('cli.commands.deploy.images.capabilities', return_value={}), \
+             patch('cli.commands.deploy.images.require_archive_support'), \
+             patch('cli.commands.deploy.images._inspect', side_effect=lambda env, ref: {
+                 'Os': 'linux', 'Architecture': 'amd64', 'RepoDigests': [ref]}), \
+             patch('cli.commands.deploy.images._node_images_ready', return_value=True), \
+             patch('cli.commands.deploy.images.write_json_atomic') as write:
+            self.assertEqual(prepare(env)['images'], expected)
+        write.assert_not_called()
+        env.kind_load.assert_not_called()
 
     def test_locked_digest_is_selected_even_when_not_first(self):
         result = self.run_prepare('sha256:config', [
@@ -84,11 +134,11 @@ class PrepareImageTests(unittest.TestCase):
 
 
 class NodeImageTests(unittest.TestCase):
-    def test_skip_requires_all_workers_and_locked_tag(self):
-        """标签由清单摘要派生，因此"标签存在"即表示节点已有该摘要的内容。"""
-        expected = [{'localRef': 'retail-course/app:locked'}]
-        good = {'images': [{'repoTags': ['docker.io/retail-course/app:locked'], 'id': 'sha256:any'}]}
+    def test_skip_requires_all_workers_and_matching_config_digest(self):
+        expected = [{'localRef': 'retail-course/app:locked', 'configDigest': 'sha256:' + 'a'*64}]
+        good = {'images': [{'repoTags': ['docker.io/retail-course/app:locked'], 'id': expected[0]['configDigest']}]}
         for second, ready in ((good, True), ({'images': []}, False),
+                              ({'images': [dict(good['images'][0], id='sha256:wrong')]}, False),
                               ({'images': [{'repoTags': ['docker.io/retail-course/app:old'],
                                             'id': 'sha256:any'}]}, False)):
             with self.subTest(second=second):
@@ -103,4 +153,23 @@ class NodeImageTests(unittest.TestCase):
     def test_inspection_failure_does_not_skip_import(self):
         env = SimpleNamespace(cluster_config={'nodes': [{'name': 'w1', 'role': 'worker'}]},
                               docker_run=Mock(side_effect=DeploymentError('unavailable')))
-        self.assertFalse(_node_images_ready(env, [{'localRef': 'app'}]))
+        self.assertFalse(_node_images_ready(env, [{'localRef': 'app', 'configDigest': 'sha256:'+'a'*64}]))
+        env.docker_run.assert_called_once()
+
+    def test_running_pod_must_resolve_to_the_locked_config(self):
+        image = {'name': 'app', 'localRef': 'retail-course/app:1-locked', 'configDigest': 'sha256:'+'a'*64}
+        row = {'id': image['configDigest'], 'repoTags': ['docker.io/'+image['localRef']],
+               'repoDigests': ['import@sha256:node']}
+        env = SimpleNamespace(docker_run=Mock(return_value=json.dumps({'images': [row]})))
+        spec = {'containers': [{'name': 'app', 'image': image['localRef']}], 'nodeName': 'w'}
+        workload = {'spec': {'template': {'spec': spec}}}
+        status = {'name': 'app', 'imageID': 'import@sha256:node'}
+        pod = {'spec': spec, 'status': {'containerStatuses': [status]}}
+        verify_running_images(env, [image], [workload], [pod])
+        status['imageID'] = 'sha256:stale'
+        with self.assertRaises(DeploymentError):
+            verify_running_images(env, [image], [workload], [pod])
+        status['imageID'] = row['id']
+        spec['containers'][0]['image'] = 'stale:1'
+        with self.assertRaises(DeploymentError):
+            verify_running_images(env, [image], [workload], [pod])

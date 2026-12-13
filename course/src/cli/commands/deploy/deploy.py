@@ -208,6 +208,7 @@ def verify(env: Environment) -> dict:
     require(all(any(condition["type"] == "Ready" and condition["status"] == "True"
                     for condition in pod["status"].get("conditions", [])) for pod in active),
             "Pods are not all Ready")
+    images.verify_running_images(env, load(env.image_lock_path)["images"], deployments + stateful, active)
     mode = live_mode(env)
     require(mode in ("fixed", "hpa", "autoscaler"), "Platform has incomplete or conflicting controller state")
     desired_total = 0
@@ -262,6 +263,20 @@ def _mode_objects(env: Environment, mode: str) -> list[Mapping]:
     return []
 
 
+def _identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> tuple[dict, list]:
+    items = [*baseline, *_mode_objects(env, mode)]
+    version = env.version_info()
+    return {"mode": mode, "version": version["version"], "digest": version["digest"],
+            "paramsSha256": env.params_sha256(mode), "manifestSha256": manifest_sha256(items)}, items
+
+
+def _record_identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> dict:
+    identity, items = _identity(env, mode, baseline)
+    env.save("rendered-manifest", {"sha256": identity["manifestSha256"], "items": items})
+    env.state("ready", **identity, error=None)
+    return identity
+
+
 def switch(env: Environment, target: str) -> dict:
     """停旧控制方、应用固定基线并启动目标模式；调用方必须已持有 Lease。"""
     target = mode_name(target)
@@ -277,9 +292,9 @@ def switch(env: Environment, target: str) -> dict:
         preflight(env, render_items)
         install_baseline(env, render_items)
         module.start(env)
-        env.state("ready", mode=target, error=None)
-        after = status.snapshot(env)
         assert_only_owner(env, target)
+        _record_identity(env, target, render_items)
+        after = status.snapshot(env)
         return env.save("mode-after", {"passed": True, **after})  # type: ignore[return-value]
     except Exception as error:
         env.state("switch-failed", error=str(error))
@@ -298,12 +313,12 @@ def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
         require(saved.get("phase") not in ("restoring", "restore-failed"),
                 "Restore must complete before deploying")
         current = live_mode(env)
-        images.prepare(env)
+        prepared = images.prepare(env)
+        items = render(env)
         target_reservation = reservation_replicas(env, target)
         if current == "missing":
             env.ensure_namespace(env.namespace)
             setup_lab(env, reservation=target_reservation)
-            items = render(env)
             preflight(env, items)
             install_baseline(env, items)
             moderegistry()["fixed"].start(env)
@@ -314,21 +329,18 @@ def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
             if target != current:
                 switch(env, target)
             elif target == "fixed":
-                items = render(env)
                 preflight(env, items)
                 install_baseline(env, items)
                 moderegistry()["fixed"].start(env)
             else:
-                moderegistry()[target].check(env)
-                assert_only_owner(env, target)
+                desired, _ = _identity(env, target, items)
+                if any(saved.get(key) != value for key, value in desired.items()):
+                    switch(env, target)
+                else:
+                    moderegistry()[target].check(env)
+                    assert_only_owner(env, target)
         verification = verify(env)
         require(live_mode(env) == target, f"Requested controller ownership not established: {live_mode(env)}")
-        fixed_items = render(env)
-        mode_items = _mode_objects(env, target)
-        manifest_hash = manifest_sha256(list(fixed_items) + list(mode_items))
-        version = env.version_info()
-        params_hash = env.params_sha256(target)
-        env.save("rendered-manifest", {"sha256": manifest_hash, "items": list(fixed_items) + list(mode_items)})
         budget = status.budget_snapshot(env)
         shopping = None
         if smoke:
@@ -336,18 +348,12 @@ def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
             require(live_mode(env) == target, "Shopping smoke requires a stable mode")
             shopping = probes.smoke(env)
         payload = {
-            "mode": target,
-            "version": version["version"],
-            "digest": version["digest"],
-            "images": version["images"],
-            "paramsSha256": params_hash,
-            "manifestSha256": manifest_hash,
+            **_record_identity(env, target, items),
+            "images": prepared["images"],
             "evidence": env.evidence_rel(),
             "verification": verification,
             "budget": budget,
             "smoke": shopping,
         }
-        env.state("ready", mode=target, error=None, version=payload["version"],
-                  digest=payload["digest"], paramsSha256=params_hash, manifestSha256=manifest_hash)
         env.save("result", {"passed": True, **payload})
         return payload

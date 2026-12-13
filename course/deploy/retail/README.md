@@ -24,7 +24,7 @@
 | `overlays/local/app-config.yaml` | 应用配置：Catalog 内存、Orders 内存消息、Carts 建表开关、UI Service |
 | `overlays/local/backends.yaml` | DynamoDB Local、Redis、PostgreSQL 的副本策略、资源与 PVC 挂载 |
 | `overlays/local/remove-unused.yaml` | 删除 MySQL、RabbitMQ 相关对象 |
-| `images.lock.json` | 容器名、锁定的仓库引用与导入 kind 的本地标签（生成物） |
+| `images.lock.json` | 按容器名排序的源引用、仓库摘要、本地标签和单平台配置摘要（生成物） |
 | [`../index.json`](../index.json) | 指针：集群、base、覆盖、上游锁、镜像锁、实验台、模式 |
 
 节点资源和 kind 版本沿用集群配置。候选伸缩服务需 S0 确认，尚未冻结。2026-12-04 用户已确认进入商城部署阶段，并明确允许：DaoCloud 拒绝 Catalog 后，本次可从官方仓库拉取业务镜像、DynamoDB Local、源码构建基础镜像与依赖；Redis/PostgreSQL 优先 DaoCloud。该授权不改变集群镜像与 kind 下载约定。脚本只访问渲染清单中的镜像源，临时失败仅重试同一源，不自动回退。
@@ -33,7 +33,11 @@
 
 商城与 Metrics Server 通过同一单平台归档入口导入 kind。每次镜像准备记录 `image-transport*.json`。命令日志保留拉取失败与超时部分输出。
 
-商城镜像的 `pullRef` 和 Metrics Server 的 `metrics.json.image` 都须在 Docker `RepoDigests` 中精确匹配完整仓库名与摘要。`localRef` 由该摘要派生。商城仅在所有工作节点均已有对应标签时跳过导入。Metrics Server 部署清单直接使用导入控制平面的标签。
+商城镜像的 `pullRef` 和 Metrics Server 的 `metrics.json.image` 都须在 Docker `RepoDigests` 中精确匹配完整仓库名与摘要。`localRef` 由该摘要派生。Metrics Server 部署清单直接使用导入控制平面的标签。
+
+商城的 `sourceRef` 须与 Kustomize 渲染结果完全一致。变更源仓库、标签或指定摘要时，先在独立检出中移除待更新的锁条目，再运行 `deploy fixed` 重新生成，审查差异后与源清单一起提交。请保留其他条目，避免重新解析无关的可变标签。
+
+`configDigest` 取自 Docker 导出的 linux/amd64 镜像配置。两个 worker 的 CRI 标签和配置摘要都匹配时才跳过商城导入。导入后再次核验，部署验收还核对工作负载模板、Pod 标签和运行中的镜像 ID。缺少配置摘要的旧锁会在首次成功导入后升级。Git 按 LF 检出两个受 SHA256 保护的上游清单及镜像锁，请勿通过忽略换行差异绕过校验。
 
 ## 环境清单
 

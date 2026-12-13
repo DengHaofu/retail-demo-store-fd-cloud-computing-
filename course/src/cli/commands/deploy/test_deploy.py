@@ -4,12 +4,24 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from . import DeploymentError, command_run
+from cli.services.settings import ProjectSettings
+from lib.config import sha256_file
+
+from . import DeploymentError, command_run, deploy, manifest_sha256
 from .deploy import setup_lab
 from .images import prepare_metrics
 
 
 class ImageStoreTests(unittest.TestCase):
+    def test_checkout_matches_pinned_manifest_bytes(self):
+        settings = ProjectSettings()
+        metrics = settings.metrics_config
+        for path, config in ((settings.base_manifest, settings.upstream),
+                             (settings.resolve(metrics['manifest']), metrics)):
+            with self.subTest(file=path.name):
+                self.assertEqual(sha256_file(path), config['manifestSha256'])
+        self.assertNotIn(b'\r', settings.image_lock_path.read_bytes())
+
     def test_classic_store_rejected_before_mutation(self):
         with patch('cli.commands.deploy.Environment') as factory:
             env = factory.return_value
@@ -28,6 +40,50 @@ class ImageStoreTests(unittest.TestCase):
             for command in ('status', 'stop'):
                 self.assertTrue(command_run(command, lambda env: True))
             factory.return_value.docker_run.assert_not_called()
+
+
+class IdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.env = MagicMock()
+        self.env.params.return_value = {'reservationReplicas': 1}
+        self.env.version_info.return_value = {'version': 'v1', 'digest': 'sha256:app'}
+        self.env.params_sha256.side_effect = lambda mode: mode + '-params'
+        self.env.save.side_effect = lambda name, value: value
+        self.base = [{'kind': 'Deployment', 'metadata': {'name': 'catalog'}}]
+        self.hpa = [{'kind': 'HorizontalPodAutoscaler', 'metadata': {'name': 'catalog'}}]
+        self.desired = dict(mode='hpa', version='v1', digest='sha256:app', paramsSha256='hpa-params',
+                            manifestSha256=manifest_sha256(self.base + self.hpa))
+        for name in ('moderegistry', 'assert_only_owner', 'stop_controllers', 'preflight',
+                     'install_baseline', 'setup_lab', 'verify', 'images.prepare', 'status.budget_snapshot'):
+            mock = patch('cli.commands.deploy.deploy.' + name)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_switch_writes_target_hashes_before_first_snapshot(self):
+        recorded = dict(mode='fixed', paramsSha256='fixed-params', manifestSha256='old')
+        self.env.state.side_effect = lambda phase, **details: recorded.update(details)
+        with patch.object(deploy, 'render', return_value=self.base), \
+             patch.object(deploy, '_mode_objects', return_value=self.hpa), \
+             patch.object(deploy.status, 'snapshot', side_effect=lambda env: dict(recorded)):
+            after = deploy.switch(self.env, 'hpa')
+        for key, value in self.desired.items():
+            self.assertEqual(after[key], value)
+
+    def test_only_an_unchanged_hpa_can_skip_reapplication(self):
+        for key in (None, 'paramsSha256', 'manifestSha256', 'digest', 'mode'):
+            self.env.state.return_value = {**self.desired, **({key: 'old'} if key else {})}
+            with self.subTest(key=key), patch.object(deploy, 'render', return_value=self.base), \
+                 patch.object(deploy, '_mode_objects', return_value=self.hpa), \
+                 patch.object(deploy, 'live_mode', return_value='hpa'), patch.object(deploy, 'switch') as switch:
+                deploy._run(self.env, mode='hpa', smoke=False)
+                self.assertEqual(switch.call_count, int(key is not None))
+
+    def test_status_uses_recorded_identity_even_after_checkout_change(self):
+        with patch('cli.commands.deploy.Environment') as factory:
+            result = command_run('status', lambda env: {'mode': 'hpa', 'recordedState': self.desired})
+            factory.return_value.version_info.assert_not_called()
+            self.assertEqual(result['digest'], self.desired['digest'])
+            self.assertEqual(result['manifestSha256'], self.desired['manifestSha256'])
 
 
 class SetupLabTests(unittest.TestCase):

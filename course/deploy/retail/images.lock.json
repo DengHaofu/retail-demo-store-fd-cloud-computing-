@@ -2,43 +2,59 @@
   "images": [
     {
       "name": "carts",
+      "sourceRef": "public.ecr.aws/aws-containers/retail-store-sample-cart:1.6.3",
       "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-cart@sha256:9ab627ec637bde4f9578e9dd9cdb0c58ff25a39a982cc83bf5d2baadc32958bb",
-      "localRef": "retail-course/carts:1.6.3-9ab627ec637b"
-    },
-    {
-      "name": "dynamodb",
-      "pullRef": "public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local@sha256:58e980787da883cdc5b6d9c75f4b5f8946fcae9c73046a43f807b0f804f6fe4d",
-      "localRef": "retail-course/dynamodb:1.25.1-58e980787da8"
+      "localRef": "retail-course/carts:1.6.3-9ab627ec637b",
+      "configDigest": "sha256:2b3640087e9b02dc5711680b96892987ae25bdb75a11a58984e2dd305fac49ef"
     },
     {
       "name": "catalog",
+      "sourceRef": "public.ecr.aws/aws-containers/retail-store-sample-catalog:1.6.3",
       "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-catalog@sha256:acd81a9508834925815586693d097c689d1f1f428b2e448ac474628513e71740",
-      "localRef": "retail-course/catalog:1.6.3-acd81a950883"
+      "localRef": "retail-course/catalog:1.6.3-acd81a950883",
+      "configDigest": "sha256:1c899e7b617a1f8312e02fd3f08b3e4da651e780ecfd1192d541ae6f92fa62fe"
     },
     {
       "name": "checkout",
+      "sourceRef": "public.ecr.aws/aws-containers/retail-store-sample-checkout:1.6.3",
       "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-checkout@sha256:9ceb704a2443b7a53ee4de76d25e1cdab38dbcf9abc310e64521d0edf4c2a77e",
-      "localRef": "retail-course/checkout:1.6.3-9ceb704a2443"
+      "localRef": "retail-course/checkout:1.6.3-9ceb704a2443",
+      "configDigest": "sha256:57e24743e753576e6a57b76037603e7ab21d121fb888858265e63492bbe57fbc"
     },
     {
-      "name": "redis",
-      "pullRef": "m.daocloud.io/docker.io/library/redis@sha256:2b35fc7d2908e25aa6aa197f97882c8a67829d3b106ad5ea5c8028f816f26aa8",
-      "localRef": "retail-course/redis:6.0-alpine-2b35fc7d2908"
+      "name": "dynamodb",
+      "sourceRef": "public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:1.25.1",
+      "pullRef": "public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local@sha256:58e980787da883cdc5b6d9c75f4b5f8946fcae9c73046a43f807b0f804f6fe4d",
+      "localRef": "retail-course/dynamodb:1.25.1-58e980787da8",
+      "configDigest": "sha256:273dcf289b7917ed2d3c871a18c492b6ccc3ae10e8ff64c2defbeb0c81f01332"
     },
     {
       "name": "orders",
+      "sourceRef": "public.ecr.aws/aws-containers/retail-store-sample-orders:1.6.3",
       "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-orders@sha256:923efb4eb893c12dc41fb419d30250a38c65724666815d398d47bd4cb6a2656f",
-      "localRef": "retail-course/orders:1.6.3-923efb4eb893"
-    },
-    {
-      "name": "ui",
-      "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-ui@sha256:e5936e5286f55bb6eb6c8bc1746a67b5c8890bf1cd3699795598856a9f0590a0",
-      "localRef": "retail-course/ui:1.6.3-e5936e5286f5"
+      "localRef": "retail-course/orders:1.6.3-923efb4eb893",
+      "configDigest": "sha256:e437193896d8b7c122308dac597e6abea146d6b17166ed146dca4a498404b292"
     },
     {
       "name": "postgresql",
+      "sourceRef": "m.daocloud.io/docker.io/library/postgres:16.1",
       "pullRef": "m.daocloud.io/docker.io/library/postgres@sha256:09f23e02d76670d3b346a3c00aa33a27cf57aab8341eedfcdaed41459d14f5c4",
-      "localRef": "retail-course/postgresql:16.1-09f23e02d766"
+      "localRef": "retail-course/postgresql:16.1-09f23e02d766",
+      "configDigest": "sha256:b0b90c1d9579032974dc7a3914392004b29e31c071524575b45ee9985f1c43ba"
+    },
+    {
+      "name": "redis",
+      "sourceRef": "m.daocloud.io/docker.io/library/redis:6.0-alpine",
+      "pullRef": "m.daocloud.io/docker.io/library/redis@sha256:2b35fc7d2908e25aa6aa197f97882c8a67829d3b106ad5ea5c8028f816f26aa8",
+      "localRef": "retail-course/redis:6.0-alpine-2b35fc7d2908",
+      "configDigest": "sha256:19150f5e615e35503bf28b1e8f215ed641da1460a168f39038c754d07315d4c6"
+    },
+    {
+      "name": "ui",
+      "sourceRef": "public.ecr.aws/aws-containers/retail-store-sample-ui:1.6.3",
+      "pullRef": "public.ecr.aws/aws-containers/retail-store-sample-ui@sha256:e5936e5286f55bb6eb6c8bc1746a67b5c8890bf1cd3699795598856a9f0590a0",
+      "localRef": "retail-course/ui:1.6.3-e5936e5286f5",
+      "configDigest": "sha256:f0cb081bbc05afffd4decda82378c9329de7b05c33dbd365fe471f79efee7aee"
     }
   ]
 }

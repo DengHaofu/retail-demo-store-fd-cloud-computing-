@@ -1,5 +1,8 @@
 """Offline regression tests for Docker's partial multi-platform image store."""
+import hashlib
+import io
 import json
+import tarfile
 import subprocess
 import unittest
 from pathlib import Path
@@ -29,7 +32,12 @@ class ImageTransportTests(unittest.TestCase):
             if args[:2] == ('image', 'save'):
                 self.assertEqual(args[2:4], ('--platform', 'linux/amd64'))
                 self.archive = Path(args[5])
-                self.archive.write_bytes(b'platform archive')
+                with tarfile.open(self.archive, 'w') as bundle:
+                    for name, data in [('manifest.json', b'[{"Config":"config","RepoTags":["app:locked"]}]'),
+                                       ('config', b'platform config')]:
+                        member = tarfile.TarInfo(name)
+                        member.size = len(data)
+                        bundle.addfile(member, io.BytesIO(data))
                 if save_error:
                     raise RuntimeError(save_error)
                 return ''
@@ -48,8 +56,9 @@ class ImageTransportTests(unittest.TestCase):
 
     def load(self, docker, kind):
         record = Mock()
-        load_archive(docker, kind, ['app:locked'], 'test', ['worker', 'worker2'],
-                     timeout=180, record=record)
+        configs = load_archive(docker, kind, ['app:locked'], 'test', ['worker', 'worker2'],
+                               timeout=180, record=record)
+        self.assertEqual(configs, {'app:locked': 'sha256:' + hashlib.sha256(b'platform config').hexdigest()})
         return record.call_args.args[0]
 
     def test_containerd_uses_single_platform_archive_and_cleanup(self):
