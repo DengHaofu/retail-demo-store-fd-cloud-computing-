@@ -251,11 +251,17 @@ class Environment:
 
     # ------------------------------------------------------------------ 配置、版本与清单
     def version_info(self, extra_images: Sequence[Mapping[str, object]] = ()) -> Mapping[str, object]:
-        """应用版本与镜像摘要；images.lock.json 缺失时不得伪造。"""
+        """应用版本与镜像摘要；images.lock.json 缺失时不得伪造。
+
+        摘要只取跨存储驱动稳定的字段：``pullRef`` 是 registry 清单摘要，
+        ``localRef`` 由它派生。``docker image inspect`` 的 ``Id`` 在 overlay2 与
+        containerd 镜像存储下语义不同（config digest vs index digest），因此不能
+        进入部署身份，否则同一套镜像会得到不同的实验身份。
+        """
         lock = load(self.image_lock_path)
         images = list(lock["images"])  # type: ignore[arg-type]
-        payload = [[image["name"], image["pullRef"], image["imageId"]] for image in images]
-        payload += [[image.get("name", "controller"), image.get("pullRef", ""), image.get("imageId", "")]
+        payload = [[image["name"], image["pullRef"], image["localRef"]] for image in images]
+        payload += [[image.get("name", "controller"), image.get("pullRef", ""), image.get("localRef", "")]
                     for image in extra_images]
         return {
             "version": str(self.upstream["tag"]),

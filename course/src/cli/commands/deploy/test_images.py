@@ -46,11 +46,14 @@ class PrepareImageTests(unittest.TestCase):
         return result['images'][0]
 
     def test_storage_driver_id_change_preserves_registry_lock(self):
+        """存储驱动改变 Id 语义时，锁文件与本地标签都不受影响。"""
         for image_id in ('sha256:config', 'sha256:index'):
             with self.subTest(image_id=image_id):
                 result = self.run_prepare(image_id, [self.digest])
                 self.assertEqual(result['pullRef'], self.digest)
-                self.assertEqual(result['imageId'], image_id)
+                # 锁文件不再记录存储相关的 Id，标签由清单摘要派生。
+                self.assertNotIn('imageId', result)
+                self.assertEqual(result['localRef'], 'retail-course/app:1-locked')
 
     def test_locked_digest_is_selected_even_when_not_first(self):
         result = self.run_prepare('sha256:config', [
@@ -81,11 +84,13 @@ class PrepareImageTests(unittest.TestCase):
 
 
 class NodeImageTests(unittest.TestCase):
-    def test_skip_requires_all_workers_and_exact_id(self):
-        expected = [{'localRef': 'retail-course/app:locked', 'imageId': 'sha256:expected'}]
-        good = {'images': [{'repoTags': ['docker.io/retail-course/app:locked'], 'id': 'sha256:expected'}]}
+    def test_skip_requires_all_workers_and_locked_tag(self):
+        """标签由清单摘要派生，因此"标签存在"即表示节点已有该摘要的内容。"""
+        expected = [{'localRef': 'retail-course/app:locked'}]
+        good = {'images': [{'repoTags': ['docker.io/retail-course/app:locked'], 'id': 'sha256:any'}]}
         for second, ready in ((good, True), ({'images': []}, False),
-                              ({'images': [dict(good['images'][0], id='sha256:old')]}, False)):
+                              ({'images': [{'repoTags': ['docker.io/retail-course/app:old'],
+                                            'id': 'sha256:any'}]}, False)):
             with self.subTest(second=second):
                 env = SimpleNamespace(
                     cluster_config={'nodes': [{'name': 'cp', 'role': 'control-plane'},
@@ -98,4 +103,4 @@ class NodeImageTests(unittest.TestCase):
     def test_inspection_failure_does_not_skip_import(self):
         env = SimpleNamespace(cluster_config={'nodes': [{'name': 'w1', 'role': 'worker'}]},
                               docker_run=Mock(side_effect=DeploymentError('unavailable')))
-        self.assertFalse(_node_images_ready(env, [{'localRef': 'app', 'imageId': 'id'}]))
+        self.assertFalse(_node_images_ready(env, [{'localRef': 'app'}]))

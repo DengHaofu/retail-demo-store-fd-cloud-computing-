@@ -72,10 +72,10 @@ def prepare(env: Environment) -> dict:
         tag_source = source.rsplit("@", 1)[0] if "@" in source else source
         _, _, tag = tag_source.rpartition(":")
         require(tag and "/" not in tag, f"Image reference needs a tag: {source}")
-        local_ref = f"retail-course/{name}:{tag}-{info['Id'].split(':')[1][:12]}"
+        # 本地标签由 registry 清单摘要派生：跨存储驱动稳定，可作为节点缓存判据。
+        local_ref = f"retail-course/{name}:{tag}-{digest.rsplit(':', 1)[1][:12]}"
         env.docker_run("tag", ref, local_ref)
-        locked.append({"name": name, "pullRef": digest,
-                       "imageId": info["Id"], "localRef": local_ref})
+        locked.append({"name": name, "pullRef": digest, "localRef": local_ref})
         env.save("images-progress", {"images": locked})
     value = {"images": locked}
     write_json_atomic(env.image_lock_path, value)
@@ -85,7 +85,12 @@ def prepare(env: Environment) -> dict:
 
 
 def _node_images_ready(env: Environment, locked: list[dict]) -> bool:
-    """节点 containerd 已有所需镜像且 ID 一致时跳过 kind load。"""
+    """每个工作节点都已有带清单摘要的本地标签时跳过 kind load。
+
+    本地标签由 ``pullRef`` 的清单摘要派生，因此"标签存在"即表示节点上已导入
+    该摘要的内容。节点侧 ``crictl`` 的 ``id`` 是 config digest、``repoDigests``
+    是导入时生成的内部摘要，两者都不能与 registry 清单摘要直接比较。
+    """
     for node in env.cluster_config["nodes"]:
         if node["role"] != "worker":
             continue
@@ -93,10 +98,9 @@ def _node_images_ready(env: Environment, locked: list[dict]) -> bool:
             images = json.loads(env.docker_run("exec", node["name"], "crictl", "images", "-o", "json"))["images"]
         except DeploymentError:
             return False
+        tags = {tag for image in images for tag in image.get("repoTags", [])}
         for expected in locked:
-            actual = next((image for image in images
-                           if "docker.io/" + expected["localRef"] in image.get("repoTags", [])), None)
-            if actual is None or actual["id"] != expected["imageId"]:
+            if "docker.io/" + expected["localRef"] not in tags:
                 return False
     return True
 
@@ -111,8 +115,12 @@ def prepare_metrics(env: Environment) -> dict:
         _pull(env, ref)
     info = _inspect(env, ref)
     require(info["Os"] == "linux" and info["Architecture"] == "amd64", "Metrics image platform mismatch")
-    local = f"retail-course/metrics-server:{metric['version']}-{info['Id'].split(':')[1][:12]}"
+    # 与业务镜像同口径：本地标签由 registry 清单摘要派生，不用存储相关的 Id。
+    digest = next((value for value in info.get("RepoDigests", [])
+                   if value.split("@", 1)[0] == ref.split("@", 1)[0]), None)
+    require(digest, f"Missing registry digest for metrics-server: {ref}")
+    local = f"retail-course/metrics-server:{metric['version']}-{digest.rsplit(':', 1)[1][:12]}"
     env.docker_run("tag", ref, local)
     control_plane = [node["name"] for node in env.cluster_config["nodes"] if node["role"] == "control-plane"]
     env.kind_load([local], nodes=control_plane)
-    return env.save("lab-image", {"pullRef": ref, "localRef": local, "imageId": info["Id"]})  # type: ignore[return-value]
+    return env.save("lab-image", {"pullRef": digest, "localRef": local})  # type: ignore[return-value]
