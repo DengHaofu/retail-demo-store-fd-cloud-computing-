@@ -257,17 +257,20 @@ def _mode_objects(env: Environment, mode: str) -> list[Mapping]:
         import cli.commands.deploy.modes.hpa as hpa_mode
         return list(hpa_mode.objects(env))
     if mode == "autoscaler":
-        config = env.control_plane.get("controller")
-        if isinstance(config, Mapping) and config.get("manifest"):
-            return [load(env.resolve(config["manifest"]))]  # type: ignore[list-item]
+        return env.b2.objects
     return []
 
 
 def _identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> tuple[dict, list]:
     items = [*baseline, *_mode_objects(env, mode)]
     version = env.version_info()
-    return {"mode": mode, "version": version["version"], "digest": version["digest"],
-            "paramsSha256": env.params_sha256(mode), "manifestSha256": manifest_sha256(items)}, items
+    identity = {"mode": mode, "version": version["version"], "digest": version["digest"],
+                "manifestSha256": manifest_sha256(items)}
+    if mode == "autoscaler":
+        identity.update(env.b2.identity)
+    else:
+        identity["paramsSha256"] = env.params_sha256(mode)
+    return identity, items
 
 
 def _record_identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> dict:

@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from functools import cached_property
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -69,7 +70,8 @@ def command_run(command: str, function):
                 recorded = result["recordedState"] if "recordedState" in result else env.state()
                 mode = result.get("finalState", {}).get("mode", result.get("mode"))
                 if mode is None or recorded.get("mode") == mode:
-                    for field in ("version", "digest", "paramsSha256", "manifestSha256"):
+                    for field in ("version", "digest", "paramsSha256", "manifestSha256",
+                                  "controllerImageDigest", "controllerConfigSha256"):
                         if field in recorded:
                             result.setdefault(field, recorded[field])
             env.save_result(result)
@@ -164,6 +166,12 @@ class Environment:
     def params(self, mode: str) -> Mapping[str, object]:
         name = mode_name(mode)
         return self.settings.params(name)
+
+    @cached_property
+    def b2(self):
+        """Keep the validated image, config bytes and manifests together for this invocation."""
+        from .modes.autoscaler import prepare
+        return prepare(self)
 
     def catalog(self):
         """渲染后的商城对象目录；缓存一次，供命令派生集合与卷映射。"""

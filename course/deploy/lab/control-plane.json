@@ -11,5 +11,9 @@
     "cpu": "200m",
     "memory": "256Mi"
   },
-  "controller": null
+  "controller": {
+    "manifest": "control/autoscaler/deployment.yaml",
+    "imageLock": "control/autoscaler/image.lock.json",
+    "shutdownContract": "SIGTERM-quiesce-before-exit"
+  }
 }

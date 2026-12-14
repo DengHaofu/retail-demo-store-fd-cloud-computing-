@@ -7,7 +7,7 @@ from decimal import Decimal
 from lib.kubernetes import effective_requests, quantity, read_resources
 
 from . import Environment, command_run, require, utc
-from .modes import control_usage, live_mode
+from .modes import autoscaler, control_usage, live_mode
 
 
 def snapshot(env: Environment) -> dict:
@@ -19,8 +19,10 @@ def snapshot(env: Environment) -> dict:
     workloads = env.cluster.get("deployments", namespace=env.namespace)["items"]
     stateful = env.cluster.get("statefulsets", namespace=env.namespace)["items"]
     hpas = env.cluster.get("hpa", namespace=env.namespace)["items"]
-    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
-    controller_pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns) if controller else []
+    controller = autoscaler.status(env)["controller"]
+    usage = control_usage(env)
+    controller["usage"] = [row for row in usage["samples"]
+                           if row["namespace"] == env.control_ns and row["pod"].startswith(env.controller + "-")]
     replicas = {}
     for workload in workloads + stateful:
         replicas[workload["metadata"]["name"]] = {
@@ -38,14 +40,9 @@ def snapshot(env: Environment) -> dict:
             "current": item.get("status", {}).get("currentReplicas"),
             "conditions": item.get("status", {}).get("conditions", []),
         } for item in hpas],
-        "controller": {
-            "desired": controller["spec"].get("replicas") if controller else 0,
-            "actual": controller.get("status", {}).get("replicas") if controller else 0,
-            "ready": controller.get("status", {}).get("readyReplicas") if controller else 0,
-            "pods": [pod["metadata"]["uid"] for pod in controller_pods],
-        },
+        "controller": controller,
         "replicas": replicas,
-        "controlUsage": control_usage(env),
+        "controlUsage": usage,
         "metricsApiInstalled": bool(env.cluster.apiservice("v1beta1.metrics.k8s.io")),
     }
 
