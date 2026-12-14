@@ -157,6 +157,35 @@ def _controller_log_text(session: Session, *, since_iso: str) -> str:
 
 # ---------------------------------------------------------------------- 主循环
 
+def build_events_baseline(get_events, namespaces, *, attempts: int = 5,
+                          sleep=time.sleep) -> set[tuple] | None:
+    """按命名空间建立事件启动基线；任一命名空间重试耗尽返回 None。
+
+    get_events(namespace) 返回该命名空间的事件列表或抛异常。两个命名空间
+    都建立基线后才能开始采样，否则旧事件会被当成新事件写入记录。
+    """
+    seen: set[tuple] = set()
+    pending = list(namespaces)
+    tries = 0
+    while pending:
+        tries += 1
+        retry = []
+        for namespace in pending:
+            try:
+                items = get_events(namespace)
+            except Exception as error:
+                log(f"observe: events baseline {namespace} attempt {tries} failed: {error}")
+                retry.append(namespace)
+                continue
+            event_rules.prefill_seen(items, namespace=namespace, seen=seen)
+        pending = retry
+        if pending and tries < attempts:
+            sleep(2.0)
+        elif pending:
+            return None
+    return seen
+
+
 def run(*, records_dir: Path, duration: int | None = None) -> int:
     if duration is not None and duration <= 0:
         return output.fail(COMMAND, stage=STAGE,
@@ -180,13 +209,23 @@ def run(*, records_dir: Path, duration: int | None = None) -> int:
     previous_counters: dict[str, dict[str, dict]] = {}
     previous_replicas: dict[str, int] = {}
     previous_pods: dict[str, dict] = {}
-    seen_events: set[tuple] = set()
     seen_decisions: set = set()
     last_tick = utc_now().isoformat()
     started = time.monotonic()
     last_monotonic = started
     first_window = True
     samples = 0
+
+    # 启动基线：把已存在的历史事件标记为已见，只记录本次运行期间产生的事件；
+    # 两个命名空间都必须建立基线，重试耗尽则明确失败（不返回 ok=true）
+    seen_events = build_events_baseline(
+        lambda ns: session.cluster.get("events", namespace=ns)["items"],
+        (session.namespace, session.control_ns))
+    if seen_events is None:
+        return output.fail(COMMAND, stage=STAGE,
+                           message="事件启动基线建立失败：重试耗尽，集群事件仍不可读",
+                           code="baseline_failed", exit_code=output.EXIT_FAIL)
+    log(f"observe events baseline: {len(seen_events)} historical events marked seen")
 
     while not stop.flag.is_set():
         tick_start = time.monotonic()
@@ -339,18 +378,14 @@ def run(*, records_dir: Path, duration: int | None = None) -> int:
                                                **validity},
                                     **budget})
 
-        # k8s 事件归一（新业务命名空间 + 控制命名空间）
+        # k8s 事件归一（新业务命名空间 + 控制命名空间；历史事件已被启动基线排除）
         for namespace in (session.namespace, session.control_ns):
             try:
                 k8s_events = session.cluster.get("events", namespace=namespace)["items"]
             except KubernetesError:
                 continue
-            for event in k8s_events:
-                metadata = event.get("metadata", {})
-                key = (namespace, metadata.get("uid"), metadata.get("resourceVersion"))
-                if key in seen_events:
-                    continue
-                seen_events.add(key)
+            for event in event_rules.select_new_events(k8s_events, namespace=namespace,
+                                                       seen=seen_events):
                 normalized = event_rules.normalize_k8s_event(event, services=services)
                 if normalized:
                     normalized["namespace"] = namespace
