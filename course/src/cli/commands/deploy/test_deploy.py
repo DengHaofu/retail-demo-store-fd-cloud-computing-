@@ -53,7 +53,7 @@ class IdentityTests(unittest.TestCase):
         self.hpa = [{'kind': 'HorizontalPodAutoscaler', 'metadata': {'name': 'catalog'}}]
         self.desired = dict(mode='hpa', version='v1', digest='sha256:app', paramsSha256='hpa-params',
                             manifestSha256=manifest_sha256(self.base + self.hpa))
-        for name in ('moderegistry', 'assert_only_owner', 'stop_controllers', 'preflight',
+        for name in ('moderegistry', 'assert_only_owner', 'stop_controllers', 'set_reservation', 'preflight',
                      'install_baseline', 'setup_lab', 'verify', 'images.prepare', 'status.budget_snapshot'):
             mock = patch('cli.commands.deploy.deploy.' + name)
             mock.start()

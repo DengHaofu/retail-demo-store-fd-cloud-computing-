@@ -9,7 +9,7 @@ from lib.kubernetes import effective_requests, quantity
 from . import OWNER, Environment, command_run, manifest_sha256, mode_name, require
 from . import images, manifest, probes, status
 from .modes import (assert_only_owner, live_mode, metrics_available,
-                    moderegistry, reservation_replicas, stop_controllers)
+                    moderegistry, reservation_replicas, set_reservation, stop_controllers)
 
 
 def render(env: Environment) -> list[Mapping]:
@@ -17,13 +17,14 @@ def render(env: Environment) -> list[Mapping]:
     return manifest.render(env)
 
 
-def preflight(env: Environment, items: Sequence[Mapping]) -> dict:
+def preflight(env: Environment, items: Sequence[Mapping], *, switching: bool = False) -> dict:
     """部署前核对节点、归属、无 HPA、配额与单节点可放置性。"""
     nodes = env.validate_cluster()
     if env.cluster.get_optional("namespace", env.namespace):
         env.ensure_namespace(env.namespace)
-        require(not env.cluster.get("hpa", namespace=env.namespace)["items"],
-                "Active HPA: stop via the mode owner first")
+        if not switching:
+            require(not env.cluster.get("hpa", namespace=env.namespace)["items"],
+                    "Active HPA: stop via the mode owner first")
     remaining = {}
     for node in nodes:
         if "node-role.kubernetes.io/control-plane" in node["metadata"].get("labels", {}):
@@ -68,7 +69,7 @@ def preflight(env: Environment, items: Sequence[Mapping]) -> dict:
     })  # type: ignore[return-value]
 
 
-def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
+def setup_lab(env: Environment) -> dict:
     """确保 Metrics Server、控制预留、控制配额与 T03 所需的 SA/RBAC 存在。"""
     local = images.prepare_metrics(env)["localRef"]
     metric = env.metrics_config
@@ -101,6 +102,20 @@ def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
     control_quota = str(env.control_plane["controlQuotaName"])
     name = env.reservation
     labels = {**OWNER, "app.kubernetes.io/name": name}
+    current = env.cluster.get_optional("deployment", name, env.control_ns)
+    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
+    active = controller and (controller["spec"].get("replicas") or
+                             env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns))
+    reservation = 0 if active else 1
+    if current:
+        require(OWNER.items() <= current["metadata"].get("labels", {}).items(), "Foreign control reservation")
+        require(current["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"] == reserve,
+                "Control reservation budget mismatch")
+    quota = env.cluster.get_optional("resourcequota", control_quota, env.control_ns)
+    if quota:
+        require(OWNER.items() <= quota["metadata"].get("labels", {}).items()
+                and quota["spec"]["hard"] == {"requests." + k: v for k, v in reserve.items()},
+                "Unexpected control quota")
     control_objects = [
         {"apiVersion": "v1", "kind": "ResourceQuota",
          "metadata": {"name": control_quota, "namespace": env.control_ns, "labels": OWNER},
@@ -118,8 +133,12 @@ def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
                                       "imagePullPolicy": "Never", "command": ["sleep", "2147483647"],
                                       "resources": {"requests": reserve, "limits": {"memory": reserve["memory"]}}}]}}}},
     ]
-    env.cluster.apply(control_objects, dry_run=False)
-    env.cluster.wait_workload("deployment", name, namespace=env.control_ns)
+    # Bootstrap missing objects only. Never resize the reservation before handoff.
+    missing = [obj for obj, existing in zip(control_objects, (quota, current)) if not existing]
+    if missing:
+        env.cluster.apply(missing, dry_run=False)
+    if not current:
+        env.cluster.wait_workload("deployment", name, namespace=env.control_ns, replicas=reservation)
     setup_b2_contract(env)
     env.cluster.wait_for("Metrics API ready", lambda: metrics_available(env), timeout=150)
     return env.save("lab", {"reservation": name, "requests": reserve, "metrics": {"localRef": local}})  # type: ignore[return-value]
@@ -165,7 +184,7 @@ def setup_b2_contract(env: Environment) -> dict:
         "requests": env.control_plane["controlRequests"], "strategy": "Recreate", "replicas": 1,
         "entrypoint": ["python", "-B", "-m", "autoscaler.main", "start", "--config", "<container-config-path>"],
         "shutdownContract": "SIGTERM-quiesce-before-exit",
-        "status": "RBAC/contract ready; real controller image, implementation and integration pending T03",
+        "status": "RBAC applied",
     })  # type: ignore[return-value]
 
 
@@ -285,22 +304,49 @@ def switch(env: Environment, target: str) -> dict:
     target = mode_name(target)
     before = status.snapshot(env)
     require(before.get("mode") not in ("restoring", "restore-failed"), "Restore must complete before enabling controllers")
+    env.check_lease()
     module = moderegistry()[target]
     module.check(env)
     render_items = render(env)
+    reservation_replicas(env, target)
+    preflight(env, render_items, switching=True)
+    env.cluster.apply(render_items, dry_run=True)
+    if target == "hpa":
+        env.cluster.apply(_mode_objects(env, target), dry_run=True)
     env.save("mode-before", before)
     env.state("switching", requestedMode=target, error=None)
+    stopped = False
     try:
         stop_controllers(env)
-        preflight(env, render_items)
+        stopped = True
+        set_reservation(env, target)
+        env.check_lease()
         install_baseline(env, render_items)
         module.start(env)
         assert_only_owner(env, target)
+        verify(env)
         _record_identity(env, target, render_items)
         after = status.snapshot(env)
         return env.save("mode-after", {"passed": True, **after})  # type: ignore[return-value]
     except Exception as error:
-        env.state("switch-failed", error=str(error))
+        # Never start a second writer after an unconfirmed shutdown.
+        failure = {"requestedMode": target, "error": str(error), "previousStopped": stopped}
+        if stopped:
+            try:
+                stop_controllers(env)
+                env.state("switching", **failure)
+                set_reservation(env, "fixed")
+                install_baseline(env, render_items)
+                moderegistry()["fixed"].start(env)
+                _record_identity(env, "fixed", render_items)
+                failure["recoveredMode"] = "fixed"
+            except Exception as recovery:
+                failure["recoveryError"] = str(recovery)
+        env.save("switch-failure", failure)
+        if "recoveredMode" in failure:
+            env.state("ready", requestedMode="fixed", lastSwitchFailure=failure)
+        else:
+            env.state("switch-failed", **failure)
         raise
 
 
@@ -310,6 +356,7 @@ def run(*, mode: str = "fixed", smoke: bool = False) -> dict:
 
 def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
     target = mode_name(mode)
+    require(not smoke or target != "autoscaler", "--smoke requires fixed or hpa mode")
     with env.mutation():
         env.validate_cluster()
         saved = env.state()
@@ -318,21 +365,28 @@ def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
         current = live_mode(env)
         prepared = images.prepare(env)
         items = render(env)
-        target_reservation = reservation_replicas(env, target)
+        reservation_replicas(env, target)
+        if target == "autoscaler":
+            # Avoid touching the lab if image build or policy parsing fails.
+            _ = env.b2
         if current == "missing":
             env.ensure_namespace(env.namespace)
-            setup_lab(env, reservation=target_reservation)
+            setup_lab(env)
+            if target == "autoscaler":
+                moderegistry()[target].check(env)
             preflight(env, items)
+            set_reservation(env, "fixed")
             install_baseline(env, items)
             moderegistry()["fixed"].start(env)
             if target != "fixed":
                 switch(env, target)
         else:
-            setup_lab(env, reservation=target_reservation)
+            setup_lab(env)
             if target != current:
                 switch(env, target)
             elif target == "fixed":
                 preflight(env, items)
+                set_reservation(env, "fixed")
                 install_baseline(env, items)
                 moderegistry()["fixed"].start(env)
             else:
@@ -341,13 +395,15 @@ def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
                     switch(env, target)
                 else:
                     moderegistry()[target].check(env)
-                    assert_only_owner(env, target)
+                    if target == "autoscaler":
+                        moderegistry()[target].verify(env)
+                    else:
+                        assert_only_owner(env, target)
         verification = verify(env)
         require(live_mode(env) == target, f"Requested controller ownership not established: {live_mode(env)}")
         budget = status.budget_snapshot(env)
         shopping = None
         if smoke:
-            require(target in ("fixed", "hpa"), "--smoke requires fixed or hpa mode")
             require(live_mode(env) == target, "Shopping smoke requires a stable mode")
             shopping = probes.smoke(env)
         payload = {

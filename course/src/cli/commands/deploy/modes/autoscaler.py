@@ -121,8 +121,6 @@ def check(env: Environment) -> Mapping[str, object]:
 def start(env: Environment) -> Mapping[str, object]:
     env.check_lease()
     bundle = env.b2
-    env.cluster.scale("deployment", env.reservation, 0, namespace=env.control_ns)
-    env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns, replicas=0)
     env.check_lease()
     env.cluster.apply(bundle.objects, dry_run=False)
     env.cluster.wait_workload("deployment", env.controller, namespace=env.control_ns, replicas=1)
@@ -146,6 +144,7 @@ def stop(env: Environment) -> Mapping[str, object]:
     env.check_lease()
     controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
     if controller:
+        require(OWNER.items() <= controller["metadata"].get("labels", {}).items(), "Foreign B2 Deployment")
         env.cluster.scale("deployment", env.controller, 0, namespace=env.control_ns)
         env.cluster.wait_workload("deployment", env.controller, namespace=env.control_ns, replicas=0)
     require(not env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns),
