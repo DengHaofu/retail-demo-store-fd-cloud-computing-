@@ -1,0 +1,36 @@
+{
+  "namespace": "retail-dev",
+  "intervalSeconds": 15,
+  "httpPort": 8080,
+  "metricsPort": 8080,
+  "requestTimeoutSeconds": 5,
+  "dryRun": false,
+  "policy": {
+    "note": "PROVISIONAL: qpsPerPod values are development placeholders, NOT S0 results. Replace after S0 calibration and freeze before formal runs.",
+    "tolerance": 0.1,
+    "staleSeconds": 45,
+    "scaleUp": {
+      "maxStep": 2
+    },
+    "scaleDown": {
+      "maxStep": 1,
+      "stabilizationSeconds": 60
+    },
+    "services": [
+      {
+        "name": "catalog",
+        "minReplicas": 1,
+        "maxReplicas": 4,
+        "qpsPerPod": 50,
+        "cpuTargetUtilization": 0.6
+      },
+      {
+        "name": "carts",
+        "minReplicas": 1,
+        "maxReplicas": 4,
+        "qpsPerPod": 30,
+        "cpuTargetUtilization": 0.6
+      }
+    ]
+  }
+}
