@@ -170,6 +170,7 @@ cli/
 - 模式参数在 `course/deploy/control/<mode>/params.json`，是唯一真源；旧名 B0/B1/B2 只作为 CLI 输入别名（B0=fixed、B1=hpa、B2=autoscaler），状态记录统一写新名。
 - 参数由 CLI 渲染成 ConfigMap 挂载，**不烘进镜像**；改参数不重建镜像。
 - 每次部署/切换记录 `mode + version + digest + paramsSha256 + manifestSha256`，其中 `manifestSha256` 是渲染后商城清单加目标模式对象（含探针、preStop、宽限期等生命周期配置）的摘要，实验数据据此回溯。
+- 内部切换在写入 `mode-after` 快照前更新目标模式的完整身份。`status` 使用集群记录的部署身份。重复部署 HPA 时，身份相同就保留控制器并核验运行状态，身份变化则重新应用。
 - `deploy` 是声明式入口：首次执行安装商城；已有环境同一模式执行幂等恢复，不同模式则先校验目标、停旧控制方、应用固定基线并启动新模式；收尾都断言只有一个副本控制方。
 - `scale` 只改一个已登记业务服务的副本数，要求当前是 fixed 模式且没有 HPA、没有控制器在跑；它不改模式、不改参数文件，也不与 `deploy` 并发。
 - `status --check` 是破坏性验收套件（会切模式、压两条 HPA 负载、重启节点并清空业务数据），不是只读探针；排错后可用 `--checks` 只重跑受影响项。`--checks restart-desktop` 是显式的宿主级检查，默认不包含。

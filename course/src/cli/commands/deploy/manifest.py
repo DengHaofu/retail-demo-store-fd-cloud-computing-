@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from lib.config import load, sha256_file
 
 from . import OWNER, require, DeploymentError
+from .images import _source_parts
 from cli.services import ServiceError
 from cli.services import manifests as service_manifests
 
@@ -51,7 +52,7 @@ def render(env: "Environment") -> list[Mapping]:
     settings = {(item["kind"], item["metadata"]["name"]): item.get("data", {})
                 for item in items if item["kind"] in ("ConfigMap", "Secret")}
     lock = load(env.image_lock_path)
-    image_map = {image["name"]: image["localRef"] for image in lock["images"]}
+    image_map = {image["name"]: image for image in lock["images"]}
     workloads = []
     for item in items:
         item["metadata"].setdefault("labels", {}).update(OWNER)
@@ -76,7 +77,9 @@ def render(env: "Environment") -> list[Mapping]:
             container_name = str(container["name"])
             require(container_name in image_map,
                     f"{name}: no images.lock entry for container {container_name}")
-            container["image"] = image_map[container_name]
+            entry = image_map[container_name]
+            _source_parts(container_name, container["image"], entry)
+            container["image"] = entry["localRef"]
             container["imagePullPolicy"] = "Never"
             resources = container.get("resources", {})
             require(resources.get("requests", {}).get("cpu") and resources.get("requests", {}).get("memory"),

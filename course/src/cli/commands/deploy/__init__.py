@@ -17,6 +17,7 @@ from pathlib import Path
 from lib.config import (canonical_json, load, params_sha256, require_keys,
                         require_mapping, sha256_bytes, sha256_file)
 from lib.kubernetes import KubernetesError, quantity
+from lib.kubernetes.images import require_containerd
 from cli.services import ServiceError
 from cli.services.settings import ProjectSettings, REPO_ROOT, COURSE_ROOT, SRC_ROOT
 from cli.services.runtime import build_cluster
@@ -52,18 +53,25 @@ def command_run(command: str, function):
     """构造 Environment 并执行；最终结果与失败都写规范 result.json。"""
     env = Environment(command)
     try:
+        # Check before taking the Lease. Keep diagnostics and shutdown available on old installations.
+        if command not in ("status", "stop"):
+            driver_status = env.docker_run("info", "--format", "{{json .DriverStatus}}")
+            try:
+                require_containerd(json.loads(driver_status))
+            except (ValueError, RuntimeError) as error:
+                raise DeploymentError(str(error)) from error
         result = function(env)
         if isinstance(result, dict):
             if "evidence" not in result:
                 result["evidence"] = env.evidence_rel()
             if "version" not in result:
-                try:
-                    info = env.version_info()
-                except Exception:
-                    pass
-                else:
-                    result.setdefault("version", info["version"])
-                    result.setdefault("digest", info["digest"])
+                # A checkout may have changed since deployment. Report only recorded identity.
+                recorded = result["recordedState"] if "recordedState" in result else env.state()
+                mode = result.get("finalState", {}).get("mode", result.get("mode"))
+                if mode is None or recorded.get("mode") == mode:
+                    for field in ("version", "digest", "paramsSha256", "manifestSha256"):
+                        if field in recorded:
+                            result.setdefault(field, recorded[field])
             env.save_result(result)
         return result
     except Exception as error:
@@ -251,11 +259,17 @@ class Environment:
 
     # ------------------------------------------------------------------ 配置、版本与清单
     def version_info(self, extra_images: Sequence[Mapping[str, object]] = ()) -> Mapping[str, object]:
-        """应用版本与镜像摘要；images.lock.json 缺失时不得伪造。"""
+        """应用版本与镜像摘要；images.lock.json 缺失时不得伪造。
+
+        摘要只取跨存储驱动稳定的字段：``pullRef`` 是 registry 清单摘要，
+        ``localRef`` 由它派生。``docker image inspect`` 的 ``Id`` 在 overlay2 与
+        containerd 镜像存储下语义不同（config digest vs index digest），因此不能
+        进入部署身份，否则同一套镜像会得到不同的实验身份。
+        """
         lock = load(self.image_lock_path)
         images = list(lock["images"])  # type: ignore[arg-type]
-        payload = [[image["name"], image["pullRef"], image["imageId"]] for image in images]
-        payload += [[image.get("name", "controller"), image.get("pullRef", ""), image.get("imageId", "")]
+        payload = [[image["name"], image["pullRef"], image["localRef"]] for image in images]
+        payload += [[image.get("name", "controller"), image.get("pullRef", ""), image.get("localRef", "")]
                     for image in extra_images]
         return {
             "version": str(self.upstream["tag"]),
@@ -337,7 +351,7 @@ class Environment:
                     process.kill()
                     process.wait()
 
-    def kind_load(self, images: Sequence[str], nodes: Sequence[str] | None = None) -> None:
+    def kind_load(self, images: Sequence[str], nodes: Sequence[str] | None = None) -> dict[str, str]:
         require(self.kind_binary.is_file(), f"kind binary missing: {self.kind_binary}")
         require(sha256_file(self.kind_binary) == self.cluster_config["kind"]["sha256"],
                 "kind binary digest changed")
@@ -345,7 +359,7 @@ class Environment:
         self.log(f"Importing {len(images)} images into {','.join(workers)}")
         from lib.kubernetes.images import load_archive
         try:
-            load_archive(
+            return load_archive(
                 self.docker_run,
                 lambda *args, **kw: self.run_logged([str(self.kind_binary), *args], **kw),
                 list(images), str(self.cluster_config["cluster"]["name"]), workers,

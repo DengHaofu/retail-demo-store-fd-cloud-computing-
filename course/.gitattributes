@@ -1,0 +1,16 @@
+# Keep text byte-stable across checkouts, including manifests verified by SHA-256.
+* text=auto eol=lf
+
+# Native Windows command scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets and archives
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.exe binary

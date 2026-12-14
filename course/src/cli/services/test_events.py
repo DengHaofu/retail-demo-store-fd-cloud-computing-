@@ -96,6 +96,43 @@ class ControllerDecisionsTest(unittest.TestCase):
         self.assertEqual(second, [])
 
 
+class BaselineTest(unittest.TestCase):
+    """启动基线：历史事件标记为已见；只记录基线之后出现的事件。"""
+
+    def _item(self, uid, rv="1"):
+        return {"metadata": {"uid": uid, "resourceVersion": rv}}
+
+    def test_prefill_excludes_historical_events(self):
+        seen: set = set()
+        history = [self._item("e1"), self._item("e2")]
+        marked = events.prefill_seen(history, namespace="retail-dev", seen=seen)
+        self.assertEqual(marked, 2)
+        fresh = events.select_new_events(history, namespace="retail-dev", seen=seen)
+        self.assertEqual(fresh, [])
+
+    def test_new_events_after_baseline_are_selected(self):
+        seen: set = set()
+        events.prefill_seen([self._item("e1")], namespace="retail-dev", seen=seen)
+        fresh = events.select_new_events(
+            [self._item("e1"), self._item("e3")], namespace="retail-dev", seen=seen)
+        self.assertEqual([e["metadata"]["uid"] for e in fresh], ["e3"])
+
+    def test_same_event_is_not_selected_twice(self):
+        seen: set = set()
+        item = self._item("e9")
+        first = events.select_new_events([item], namespace="retail-dev", seen=seen)
+        second = events.select_new_events([item], namespace="retail-dev", seen=seen)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(second, [])
+
+    def test_namespaces_are_deduped_independently(self):
+        seen: set = set()
+        item = self._item("e1")
+        events.prefill_seen([item], namespace="retail-dev", seen=seen)
+        fresh = events.select_new_events([item], namespace="retail-control", seen=seen)
+        self.assertEqual(len(fresh), 1)
+
+
 class LifecycleTransitionTest(unittest.TestCase):
     def _pod(self, uid, name, ready, terminating=False):
         pod = {"metadata": {"uid": uid, "name": name, "labels": {}},
