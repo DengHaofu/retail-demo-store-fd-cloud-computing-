@@ -6,10 +6,20 @@ cli/autoscaler；不访问集群、不改副本。每条实验是一次子进程
 
 子进程由本层持有，不依赖 PID 文件；``stop_event`` 触发时终止当前子进程并停止
 后续实验，已产生的记录保留。
+
+一条 run 的完整流程（正式对照组的初始条件必须一致）：
+
+1. 可选 ``cli restore``：清空业务数据回到 fixed，消除上一组遗留的订单
+2. ``cli deploy <mode>``：切换控制方，并读出本次部署身份
+3. ``cli observe`` 与 ``cli load run`` 并行：同一 ``recordsDir``，观测覆盖整个压测
+4. 收尾：停观测、校验采集完整性（窗口数、verification）
+
+任何一步失败都保留证据并报告失败，不把不完整采集当成功。
 """
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -23,6 +33,12 @@ EXIT_USAGE = 2
 #: 矩阵必填字段；``mode`` 属于每条 run，不在顶层。
 MATRIX_FIELDS: tuple[str, ...] = ("experimentId", "runs")
 
+#: 观测在压测前需要先跑满的窗口数，保证基线窗口可用。
+OBSERVE_WARMUP_SECONDS = 20.0
+
+#: 观测收尾等待上限，避免压测结束后长时间挂着。
+OBSERVE_DRAIN_SECONDS = 30.0
+
 
 class MatrixError(ValueError):
     """矩阵文件缺失、结构非法或与 manifest 字段对不上。"""
@@ -35,7 +51,7 @@ def load_matrix(path: Path) -> Mapping[str, object]:
 
         {
           "experimentId": "E01",
-          "conditions": {          # 三组共用，写入每组的 manifest
+          "conditions": {          # 三组共用，用于声明预期条件
             "version": "v1.6.3",
             "imageDigest": "sha256:...",
             "loadParams": {...},
@@ -44,10 +60,14 @@ def load_matrix(path: Path) -> Mapping[str, object]:
           },
           "runs": [
             {"label": "B0", "mode": "fixed", "paramsSha256": "...",
-             "manifestSha256": "...", "plan": "plans/b0.json"},
+             "manifestSha256": "...", "plan": "plans/b0.json",
+             "restore": true},
             ...
           ]
         }
+
+    ``conditions`` 只是**声明**，实际值从每次部署的 stdout 读取并与它核对；
+    对不上就报告漂移，不用声明值覆盖实际值。
     """
     target = Path(path)
     try:
@@ -92,6 +112,13 @@ def load_matrix(path: Path) -> Mapping[str, object]:
             value = run.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise MatrixError(f"{where}.{field}: expected a non-empty string")
+        # 正式实验必须有压测计划，否则无法判断采集是否完整。
+        plan = run.get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            raise MatrixError(f"{where}.plan: formal runs require a load plan")
+        restore = run.get("restore", False)
+        if not isinstance(restore, bool):
+            raise MatrixError(f"{where}.restore: expected a boolean")
     return data
 
 
@@ -170,12 +197,11 @@ def run_matrix(
 ) -> Sequence[Mapping[str, object]]:
     """按矩阵串行执行实验并汇总每条结果。
 
-    每条 run 的执行顺序：``deploy <mode>`` → ``load run``。失败按 ``retries``
-    重试同一 run；``stop_event`` 置位后不再开始新的 run，并终止在途子进程。
+    失败按 ``retries`` 重试同一 run，每次尝试用独立的 ``attempt-N/`` 目录，
+    不追加到上一次的 records。``stop_event`` 置位后不再开始新的 run。
 
-    ``recordsDir`` 缺省时取 ``<output_dir>/<label>/records``，让 CLI 的记录目录
-    直接落在归档位置（README 第 6 节：records 即单次 run 的 ``--records-dir``）。
-    返回每条 run 的汇总记录，带 ``label``、``steps`` 与最终 ``ok``。
+    ``recordsDir`` 缺省时取 ``<output_dir>/<label>/attempt-N/records``，让 CLI
+    的记录目录直接落在归档位置（README 第 6 节）。
     """
     runs = matrix.get("runs")
     if not isinstance(runs, list):
@@ -187,15 +213,14 @@ def run_matrix(
                             "error": {"code": "cancelled",
                                       "message": "stop requested before run started"}})
             continue
-        results.append(_run_once(run, matrix, stop_event=stop_event,
-                                 output_dir=output_dir, cwd=cwd,
-                                 timeout=timeout, retries=retries))
+        results.append(_run_with_retries(run, stop_event=stop_event,
+                                         output_dir=output_dir, cwd=cwd,
+                                         timeout=timeout, retries=retries))
     return results
 
 
-def _run_once(
+def _run_with_retries(
     run: Mapping[str, object],
-    matrix: Mapping[str, object],
     *,
     stop_event: Event,
     output_dir: Path | None,
@@ -203,57 +228,194 @@ def _run_once(
     timeout: float,
     retries: int,
 ) -> dict[str, object]:
-    """执行一条 run：部署目标模式，再按计划压测；失败按 retries 重试。"""
+    """按 retries 重试一条 run；每次尝试独立目录，成功即返回。"""
     label = str(run.get("label"))
-    records_dir = _records_dir(run, label, output_dir)
-    if records_dir is None:
-        return {"label": label, "ok": False,
-                "error": {"code": "invalid_matrix",
-                          "message": "runs[].recordsDir is required without --output-dir"}}
-    attempt = 0
-    last: dict[str, object] = {}
-    while attempt <= retries:
+    attempts: list[dict[str, object]] = []
+    for attempt in range(1, retries + 2):
         if stop_event.is_set():
-            return {"label": label, "ok": False, "attempts": attempt,
+            return {"label": label, "ok": False, "attempts": attempts,
                     "error": {"code": "cancelled", "message": "stop requested"}}
-        steps: list[dict[str, object]] = []
-        deploy = invoke_cli(("deploy", str(run["mode"])), timeout=timeout,
-                            cwd=cwd, stop_event=stop_event)
-        steps.append({"step": "deploy", **deploy})
-        if not deploy.get("ok"):
-            last = {"label": label, "ok": False, "attempts": attempt + 1,
-                    "steps": steps, "error": deploy.get("error")}
-            attempt += 1
-            continue
-        plan = run.get("plan")
-        if isinstance(plan, str) and plan.strip():
-            load = invoke_cli(("load", "run", "--plan", plan,
-                               "--records-dir", records_dir),
-                              timeout=timeout, cwd=cwd, stop_event=stop_event)
-            steps.append({"step": "load", **load})
-            if not load.get("ok"):
-                last = {"label": label, "ok": False, "attempts": attempt + 1,
-                        "steps": steps, "error": load.get("error")}
-                attempt += 1
-                continue
-        return {"label": label, "ok": True, "attempts": attempt + 1,
-                "mode": run["mode"], "recordsDir": records_dir,
-                "steps": steps}
-    return last
+        attempt_dir = _attempt_dir(output_dir, label, attempt)
+        outcome = _run_once(run, stop_event=stop_event, cwd=cwd,
+                            timeout=timeout, attempt_dir=attempt_dir)
+        attempts.append(outcome)
+        if outcome.get("ok"):
+            return {"label": label, "ok": True, "attempts": attempts,
+                    "selectedAttempt": attempt, **outcome}
+    last = attempts[-1] if attempts else {}
+    return {"label": label, "ok": False, "attempts": attempts,
+            "error": last.get("error") or {"code": "run_failed",
+                                           "message": "all attempts failed"}}
 
 
-def _records_dir(
+def _run_once(
     run: Mapping[str, object],
-    label: str,
-    output_dir: Path | None,
-) -> str | None:
-    """确定该 run 的 CLI 记录目录：矩阵显式给出优先，否则落在归档目录下。"""
+    *,
+    stop_event: Event,
+    cwd: Path | None,
+    timeout: float,
+    attempt_dir: Path | None,
+) -> dict[str, object]:
+    """执行一次尝试：恢复 → 部署 → 观测 + 压测 → 校验采集完整性。"""
+    records_dir = _records_dir(run, attempt_dir)
+    if records_dir is None:
+        return {"ok": False,
+                "error": {"code": "invalid_matrix",
+                          "message": "recordsDir is required without --output-dir"}}
+    steps: list[dict[str, object]] = []
+
+    # 1. 恢复业务初态：三组必须从同一个空数据状态开始。
+    if run.get("restore"):
+        restored = invoke_cli(("restore",), timeout=timeout, cwd=cwd,
+                              stop_event=stop_event)
+        steps.append({"step": "restore", **restored})
+        if not restored.get("ok"):
+            return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                    "error": _with_step(restored.get("error"), "restore")}
+
+    # 2. 部署目标模式，并读出本次真实部署身份。
+    deploy = invoke_cli(("deploy", str(run["mode"])), timeout=timeout,
+                        cwd=cwd, stop_event=stop_event)
+    steps.append({"step": "deploy", **deploy})
+    if not deploy.get("ok"):
+        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                "error": _with_step(deploy.get("error"), "deploy")}
+    deployed = dict(deploy.get("stdout") or {})
+
+    # 3. 观测与压测并行：观测必须先跑起来，否则压测期间没有集群侧证据。
+    plan = str(run["plan"])
+    Path(records_dir).mkdir(parents=True, exist_ok=True)
+    observe = _start_observe(records_dir, cwd=cwd)
+    if observe is None:
+        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                "error": {"code": "observe_failed",
+                          "message": "cannot start cli observe"}}
+    steps.append({"step": "observe", "argv": ["observe"], "started": True})
+    load: Mapping[str, object] = {}
+    try:
+        load = invoke_cli(("load", "run", "--plan", plan,
+                           "--records-dir", str(records_dir)),
+                          timeout=timeout, cwd=cwd, stop_event=stop_event)
+    finally:
+        stopped = _stop_observe(observe)
+        steps.append({"step": "observe-stop", **stopped})
+    steps.append({"step": "load", **load})
+    if not load.get("ok"):
+        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                "deployed": deployed, "error": _with_step(load.get("error"), "load")}
+
+    # 4. 采集完整性校验：窗口数与 verification 都要看。
+    summary = (load.get("stdout") or {}).get("summary") or {}
+    problem = _check_capture(summary)
+    if problem:
+        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                "deployed": deployed, "capture": _capture_facts(summary),
+                "error": {"code": "capture_incomplete", "message": problem}}
+    return {"ok": True, "steps": steps, "recordsDir": str(records_dir),
+            "deployed": deployed, "capture": _capture_facts(summary),
+            "plan": plan}
+
+
+def _records_dir(run: Mapping[str, object], attempt_dir: Path | None) -> Path | None:
+    """确定该次尝试的 CLI 记录目录：矩阵显式给出优先，否则落在尝试目录下。"""
     explicit = run.get("recordsDir")
     if isinstance(explicit, str) and explicit.strip():
-        return explicit
+        return Path(explicit)
+    if attempt_dir is None:
+        return None
+    return attempt_dir / "records"
+
+
+def _attempt_dir(output_dir: Path | None, label: str, attempt: int) -> Path | None:
+    """每次尝试独立目录，避免重试把上一次的窗口追加进来。"""
     if output_dir is None:
         return None
-    return str(Path(output_dir) / label / "records")
+    return Path(output_dir) / label / f"attempt-{attempt}"
+
+
+def _with_step(error: object, step: str) -> dict[str, object]:
+    """在 CLI 错误上标注是哪一步失败，便于定位。"""
+    payload = dict(error) if isinstance(error, Mapping) else {
+        "code": "step_failed", "message": str(error)}
+    payload["step"] = step
+    return payload
+
+
+def _capture_facts(summary: Mapping[str, object]) -> dict[str, object]:
+    """提取采集完整性相关字段，供 manifest 与报告使用。"""
+    verification = summary.get("verification") or {}
+    return {
+        "windowsPlanned": summary.get("windowsPlanned"),
+        "windowsWritten": summary.get("windowsWritten"),
+        "stoppedEarly": summary.get("stoppedEarly"),
+        "validWindows": verification.get("validWindows"),
+        "consistent": verification.get("consistent"),
+        "totals": verification.get("totals"),
+    }
+
+
+def _check_capture(summary: Mapping[str, object]) -> str | None:
+    """检查压测采集是否完整；不完整时返回原因。
+
+    ``cli load run`` 会把执行器故障记进窗口并继续，顶层 ``ok`` 仍可为真，
+    所以这里必须独立核对窗口数与 verification，不能只看退出码。
+    """
+    if not summary:
+        return "load returned no summary"
+    verification = summary.get("verification") or {}
+    if summary.get("stoppedEarly"):
+        return "load stopped early"
+    planned = summary.get("windowsPlanned")
+    written = summary.get("windowsWritten")
+    if planned is None or written is None:
+        return "load summary lacks window counts"
+    if written != planned:
+        return f"windows written {written} != planned {planned}"
+    if verification.get("consistent") is False:
+        problems = verification.get("problems") or []
+        return "load verification inconsistent: " + "; ".join(map(str, problems[:3]))
+    if not verification.get("validWindows"):
+        return "no valid load window captured"
+    return None
+
+
+def _start_observe(records_dir: Path, *, cwd: Path | None) -> subprocess.Popen | None:
+    """启动前台观测子进程；由本层持有，压测结束后收尾。"""
+    command = [sys.executable, "-B", "-m", "cli", "observe",
+               "--records-dir", str(records_dir)]
+    try:
+        return subprocess.Popen(
+            command,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+
+
+def _stop_observe(process: subprocess.Popen) -> dict[str, object]:
+    """给观测发 SIGINT 让它优雅收尾，等它写完 summary 再返回。"""
+    result: dict[str, object] = {"ok": True}
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except OSError as error:
+            result.update({"ok": False, "error": str(error)})
+    try:
+        _, stderr = process.communicate(timeout=OBSERVE_DRAIN_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        _, stderr = process.communicate()
+        result.update({"ok": False, "killed": True,
+                       "message": "observe did not drain in time"})
+    result["exitCode"] = process.returncode
+    if stderr:
+        result["stderrTail"] = stderr.strip().splitlines()[-10:]
+    return result
 
 
 def _parse_single_json(text: str) -> Mapping[str, object] | None:
@@ -266,3 +428,45 @@ def _parse_single_json(text: str) -> Mapping[str, object] | None:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, Mapping) else None
+
+
+def collect_archive(
+    attempt_dir: Path | None,
+    records_dir: Path | None,
+) -> list[str]:
+    """把该次尝试的记录收进归档目录，返回相对清单。
+
+    矩阵可能把 ``recordsDir`` 指到归档目录之外；归档时把 records 与相邻的
+    ``raw/`` 复制进 ``attempt-N/``，保证 manifest 里的文件能从归档打开。
+    """
+    if attempt_dir is None or records_dir is None:
+        return []
+    target = Path(attempt_dir)
+    source = Path(records_dir)
+    if not source.is_dir():
+        return []
+    # 已经在归档目录内：不需要搬运。
+    try:
+        source.resolve().relative_to(target.resolve())
+        return _list_files(target)
+    except ValueError:
+        pass
+    destination = target / "records"
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(source, destination)
+    raw_source = source.parent / "raw"
+    if raw_source.is_dir():
+        raw_destination = target / "raw"
+        if raw_destination.exists():
+            shutil.rmtree(raw_destination)
+        shutil.copytree(raw_source, raw_destination)
+    return _list_files(target)
+
+
+def _list_files(root: Path) -> list[str]:
+    """列出目录下所有文件的相对路径；目录不存在返回空表。"""
+    if not Path(root).is_dir():
+        return []
+    return sorted(str(path.relative_to(root)) for path in Path(root).rglob("*")
+                  if path.is_file())

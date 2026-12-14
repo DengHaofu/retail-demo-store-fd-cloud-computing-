@@ -98,12 +98,16 @@ def run_isolated(
 def analyze(
     records_dir: Path,
     *,
+    service: str | None = None,
     trigger_at: datetime | None = None,
 ) -> Mapping[str, object]:
     """读 records，按窗口与触发时刻对齐，输出归因结果。
 
-    ``trigger_at`` 为空时从 events 记录里取第一条伸缩触发的时刻；只比较触发
-    前后的窗口，不推断单条请求。缺窗口或无效窗口如实标记，不补零。
+    ``trigger_at`` 为空时从 events 记录里取伸缩触发的时刻。``cli scale`` 写
+    ``at``，``observe`` 归一的伸缩触发写 ``ts``，两者都要认；同一服务既有手动
+    触发又有观测记录时，优先取手动触发（它是真正的操作时刻，不是观测到变化的
+    时刻）。只比较触发前后的窗口，不推断单条请求；缺窗口或无效窗口如实标记，
+    不补零。
     """
     root = Path(records_dir)
     events = [row for row in iter_jsonl(root / "events.jsonl") if row.get("record") == "events"]
@@ -111,8 +115,8 @@ def analyze(
     if not load_rows:
         raise ValueError(f"No load records in {root}")
 
-    trigger = _pick_trigger(events)
-    moment = trigger_at or _parse_ts(trigger.get("ts") if trigger else None)
+    trigger = _pick_trigger(events, service=service)
+    moment = trigger_at or _trigger_moment(trigger)
     windows = [_window(row) for row in load_rows]
     if moment is None:
         return {
@@ -146,11 +150,36 @@ def analyze(
     }
 
 
-def _pick_trigger(events: list[Mapping[str, object]]) -> Mapping[str, object] | None:
-    """取第一条伸缩触发事件作为触发时刻来源。"""
-    for row in events:
-        if row.get("category") == "scaling":
-            return row
+def _pick_trigger(
+    events: list[Mapping[str, object]],
+    *,
+    service: str | None = None,
+) -> Mapping[str, object] | None:
+    """挑一条伸缩触发事件作为触发时刻来源。
+
+    优先手动触发（``source=scale``，字段是 ``at``）：它是真正的操作时刻；
+    没有手动触发时退回观测到的伸缩记录（字段是 ``ts``）。指定 ``service``
+    时只在该服务的记录里挑，避免误用另一个服务的触发。
+    """
+    candidates = [row for row in events if row.get("category") == "scaling"]
+    if service:
+        scoped = [row for row in candidates if row.get("service") == service]
+        if scoped:
+            candidates = scoped
+    manual = [row for row in candidates if row.get("source") == "scale"]
+    if manual:
+        return manual[0]
+    return candidates[0] if candidates else None
+
+
+def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:
+    """读触发时刻：``cli scale`` 写 ``at``，观测记录写 ``ts``。"""
+    if not trigger:
+        return None
+    for key in ("at", "ts"):
+        moment = _parse_ts(trigger.get(key))
+        if moment is not None:
+            return moment
     return None
 
 

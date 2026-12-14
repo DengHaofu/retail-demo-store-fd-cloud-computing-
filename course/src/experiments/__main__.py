@@ -100,12 +100,22 @@ def _run(args: argparse.Namespace) -> int:
     )
     records = _record_manifests(matrix, results, output)
     manifest_module.validate([item["manifest"] for item in records])
+    drift = _detect_drift(matrix, records)
+    if drift:
+        return _fail("run", "condition_drift",
+                     "deployed identity differs from declared conditions: "
+                     + "; ".join(drift), exit_code=1)
     for item in records:
-        run_dir = output / item["label"]
-        manifest_module.write(item["manifest"], run_dir / "manifest.json")
+        attempt_dir = _selected_attempt_dir(output, item)
+        if attempt_dir is None:
+            continue
+        # 先把该次尝试的 records/raw 收进归档，再写清单，保证清单可打开。
+        batch.collect_archive(attempt_dir, Path(item["recordsDir"])
+                              if item.get("recordsDir") else None)
+        manifest_module.write(item["manifest"], attempt_dir / "manifest.json")
         # manifest 自身也是归档文件，写盘后补进清单再落一次。
-        item["manifest"]["files"] = _collect_files(run_dir)
-        manifest_module.write(item["manifest"], run_dir / "manifest.json")
+        item["manifest"]["files"] = batch._list_files(attempt_dir)
+        manifest_module.write(item["manifest"], attempt_dir / "manifest.json")
     write_json_atomic(output / "runs.json", {"runs": records})
 
     failed = [item["label"] for item in results if not item.get("ok")]
@@ -118,8 +128,18 @@ def _run(args: argparse.Namespace) -> int:
         "runs": [{"label": item["label"], "ok": item.get("ok")} for item in results],
     }
     if failed:
-        payload["error"] = {"code": "run_failed", "message": f"failed runs: {', '.join(failed)}"}
+        payload["error"] = {"code": "run_failed",
+                            "message": f"failed runs: {', '.join(failed)}"}
     return _emit(payload, exit_code=0 if not failed else 1)
+
+
+def _selected_attempt_dir(output: Path, item: Mapping) -> Path | None:
+    """定位该 run 选中的尝试目录；全部失败时取最后一次尝试。"""
+    attempts = item.get("attempts") or []
+    if not attempts:
+        return None
+    index = item.get("selectedAttempt") or len(attempts)
+    return Path(output) / str(item["label"]) / f"attempt-{index}"
 
 
 def _analyze(args: argparse.Namespace) -> int:
@@ -169,27 +189,92 @@ def _record_manifests(
     results: Sequence[dict],
     output: Path,
 ) -> list[dict]:
-    """把每条 run 的结果整理成带 manifest 的记录（不写盘）。"""
+    """把每条 run 的结果整理成带 manifest 的记录（不写盘）。
+
+    身份字段取**实际部署返回值**（``deploy`` 的 ``version`` / ``digest`` /
+    ``paramsSha256`` / ``manifestSha256``），不抄矩阵里的声明值：声明值只用于
+    核对漂移，抄它会让实际部署变化被掩盖。``loadParams`` 取实际压测计划与
+    采集结果，``nodeBudget`` 取部署返回的预算。
+    """
     conditions = dict(matrix.get("conditions") or {})
     records: list[dict] = []
     for run, outcome in zip(matrix["runs"], results):
         label = str(run["label"])
-        files = _collect_files(output / label)
-        manifest = manifest_module.build(
-            experiment_id=f"{matrix['experimentId']}-{label}",
-            mode=str(run["mode"]),
-            version=str(conditions.get("version", "")),
-            image_digest=str(conditions.get("imageDigest", "")),
-            params_sha256=str(run.get("paramsSha256", "")),
-            manifest_sha256=str(run.get("manifestSha256", "")),
-            load_params=dict(conditions.get("loadParams") or {}),
-            node_budget=dict(conditions.get("nodeBudget") or {}),
-            load_location=str(conditions.get("loadLocation", "")),
-            files=files,
-        )
-        records.append({"label": label, "ok": bool(outcome.get("ok")),
-                        "manifest": manifest, "result": outcome})
+        deployed = dict(outcome.get("deployed") or {})
+        capture = dict(outcome.get("capture") or {})
+        attempt_dir = _selected_attempt_dir(output, outcome)
+        records.append({
+            "label": label,
+            "ok": bool(outcome.get("ok")),
+            "recordsDir": outcome.get("recordsDir"),
+            "attempts": outcome.get("attempts"),
+            "selectedAttempt": outcome.get("selectedAttempt"),
+            "capture": capture,
+            "error": outcome.get("error"),
+            "manifest": manifest_module.build(
+                experiment_id=f"{matrix['experimentId']}-{label}",
+                mode=str(run["mode"]),
+                # 以下四项来自实际部署，缺失时 build 会拒绝，不会静默用声明值。
+                version=str(deployed.get("version", "")),
+                image_digest=str(deployed.get("digest", "")),
+                params_sha256=str(deployed.get("paramsSha256", "")),
+                manifest_sha256=str(deployed.get("manifestSha256", "")),
+                load_params=_actual_load_params(run, capture),
+                node_budget=_actual_budget(deployed, conditions),
+                load_location=str(deployed.get("loadLocation")
+                                  or conditions.get("loadLocation", "")),
+                files=batch._list_files(attempt_dir) if attempt_dir else [],
+            ),
+        })
     return records
+
+
+def _actual_load_params(run: Mapping, capture: Mapping) -> dict[str, object]:
+    """实际压测计划与采集窗口数；不用矩阵声明值。"""
+    params: dict[str, object] = {"plan": str(run["plan"])}
+    for key in ("windowsPlanned", "windowsWritten", "validWindows",
+                "stoppedEarly", "consistent"):
+        if capture.get(key) is not None:
+            params[key] = capture[key]
+    return params
+
+
+def _actual_budget(deployed: Mapping, conditions: Mapping) -> dict[str, object]:
+    """节点预算取部署返回值；部署未提供时退回矩阵声明值并标注来源。"""
+    budget = deployed.get("budget")
+    if isinstance(budget, Mapping) and budget:
+        return dict(budget)
+    declared = dict(conditions.get("nodeBudget") or {})
+    if declared:
+        declared["source"] = "matrix-declared"
+    return declared
+
+
+def _detect_drift(
+    matrix: dict,
+    records: Sequence[Mapping],
+) -> list[str]:
+    """把实际部署值与矩阵声明值逐字段核对，返回漂移描述。"""
+    conditions = dict(matrix.get("conditions") or {})
+    declared = {
+        "version": conditions.get("version"),
+        "imageDigest": conditions.get("imageDigest"),
+        "loadLocation": conditions.get("loadLocation"),
+    }
+    problems: list[str] = []
+    for record in records:
+        manifest = record["manifest"]
+        actual = {
+            "version": manifest["version"],
+            "imageDigest": manifest["imageDigest"],
+            "loadLocation": manifest["loadLocation"],
+        }
+        for field, expected in declared.items():
+            if expected and actual[field] != expected:
+                problems.append(
+                    f"{record['label']}: {field} declared {expected!r} "
+                    f"but deployed {actual[field]!r}")
+    return problems
 
 
 def _collect_files(run_dir: Path) -> list[str]:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lib.storage import iter_jsonl, read_json, write_json_atomic
@@ -151,22 +152,52 @@ def _phase_summary(windows: Sequence[Mapping[str, object]]) -> dict[str, object]
 
 
 def _cluster_windows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
-    """提取 cluster 记录里的窗口（同窗口多行去重），保留 valid/partial/reason。"""
-    seen: set[tuple] = set()
-    windows: list[dict[str, object]] = []
+    """按时间聚合 cluster 窗口，合并同一窗口的多行而不是只留第一行。
+
+    同一窗口会出现多行（每个服务一行、加一行预算），它们的 ``valid`` 可能
+    不同：服务行有效而预算行无效是常见的。若按"同起止时间只留第一行"去重，
+    结论会随行序变化。这里把同窗口的所有行合并：只有全部行都有效才算有效，
+    任一无效则记下原因，并把各服务与预算的有效性分别保留。
+    """
+    grouped: dict[tuple, dict[str, object]] = {}
     for row in rows:
         window = row.get("window") or {}
         key = (window.get("start"), window.get("end"))
-        if key in seen:
-            continue
-        seen.add(key)
+        slot = grouped.get(key)
+        if slot is None:
+            slot = {
+                "start": window.get("start"),
+                "end": window.get("end"),
+                "seconds": window.get("seconds"),
+                "rows": 0,
+                "validRows": 0,
+                "invalidReasons": [],
+                "services": {},
+                "budgetValid": None,
+            }
+            grouped[key] = slot
+        slot["rows"] = int(slot["rows"]) + 1
+        valid = bool(window.get("valid"))
+        if valid:
+            slot["validRows"] = int(slot["validRows"]) + 1
+        elif window.get("reason"):
+            slot["invalidReasons"].append(str(window["reason"]))
+        if row.get("kind") == "service" and row.get("service"):
+            slot["services"][str(row["service"])] = valid
+        elif row.get("kind") == "budget":
+            slot["budgetValid"] = valid
+
+    windows: list[dict[str, object]] = []
+    for slot in grouped.values():
+        rows_count = int(slot.pop("rows"))
+        valid_rows = int(slot.pop("validRows"))
+        reasons = slot.pop("invalidReasons")
+        # 全部行都有效才算这个窗口有效；部分无效保留原因，不静默当作有效。
         windows.append({
-            "start": window.get("start"),
-            "end": window.get("end"),
-            "seconds": window.get("seconds"),
-            "valid": bool(window.get("valid")),
-            "partial": bool(window.get("partial")),
-            "reason": window.get("reason"),
+            **slot,
+            "valid": valid_rows == rows_count and rows_count > 0,
+            "partial": 0 < valid_rows < rows_count,
+            "reason": "; ".join(sorted(set(reasons))) or None,
         })
     windows.sort(key=lambda item: str(item["start"]))
     return windows
@@ -211,21 +242,59 @@ def _align(
     load_windows: Sequence[Mapping[str, object]],
     cluster_windows: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object]]:
-    """把 cluster 窗口归到 load 窗口区间；不匹配就记 0 个，不补零值。"""
+    """按时间交集把 cluster 窗口归到 load 窗口，区分覆盖/部分覆盖/缺失。
+
+    两个采样周期都是 15 秒但起点可能错开（例如 load ``[0,15)`` 对 cluster
+    ``[1,16)``），用"完全包含"会把所有窗口判成缺失。这里改用交集：
+    ``overlap > 0`` 即算覆盖，``overlap < cluster 时长`` 记部分覆盖。
+
+    一个 cluster 窗口可能跨两个 load 窗口，按交集比例分摊计数，避免重复
+    计入。缺失就是 0，不补零值。
+    """
     aligned: list[dict[str, object]] = []
     for item in load_windows:
-        start, end = item["start"], item["end"]
-        matched = [
-            window for window in cluster_windows
-            if start and end and window["start"] and window["end"]
-            and str(window["start"]) >= str(start) and str(window["end"]) <= str(end)
-        ]
+        start, end = _parse_ts(item["start"]), _parse_ts(item["end"])
+        if start is None or end is None:
+            aligned.append({
+                "windowIndex": item["windowIndex"],
+                "phase": item["phase"],
+                "loadValid": item["valid"],
+                "clusterWindows": 0,
+                "clusterValidWindows": 0,
+                "coverage": "no-window",
+                "overlapSeconds": 0.0,
+            })
+            continue
+        span = (end - start).total_seconds()
+        covered = 0.0
+        matched = 0
+        valid_matched = 0
+        for window in cluster_windows:
+            other_start = _parse_ts(window["start"])
+            other_end = _parse_ts(window["end"])
+            if other_start is None or other_end is None:
+                continue
+            overlap = (min(end, other_end) - max(start, other_start)).total_seconds()
+            if overlap <= 0:
+                continue
+            matched += 1
+            covered += overlap
+            if window["valid"]:
+                valid_matched += 1
+        if matched == 0:
+            coverage = "missing"
+        elif span and covered + 1e-6 >= span:
+            coverage = "full"
+        else:
+            coverage = "partial"
         aligned.append({
             "windowIndex": item["windowIndex"],
             "phase": item["phase"],
             "loadValid": item["valid"],
-            "clusterWindows": len(matched),
-            "clusterValidWindows": sum(1 for window in matched if window["valid"]),
+            "clusterWindows": matched,
+            "clusterValidWindows": valid_matched,
+            "coverage": coverage,
+            "overlapSeconds": round(covered, 3),
         })
     return aligned
 
@@ -283,6 +352,20 @@ def _write_service_csv(analysis: Mapping[str, object], path: Path) -> Path:
 
 
 # ---------------------------------------------------------------- 小工具
+
+
+def _parse_ts(value: object) -> datetime | None:
+    """解析 ISO 8601 时间戳；``Z`` 后缀按 UTC 处理。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _count_by(rows: Sequence[Mapping[str, object]], key: str) -> dict[str, int]:

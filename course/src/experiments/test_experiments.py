@@ -120,9 +120,11 @@ class MatrixTest(unittest.TestCase):
                            "loadLocation": "pod/checkout-abc"},
             "runs": [
                 {"label": "B0", "mode": "fixed", "paramsSha256": "b" * 64,
-                 "manifestSha256": "c" * 64, "recordsDir": "rec/b0"},
+                 "manifestSha256": "c" * 64, "recordsDir": "rec/b0",
+                 "plan": "plans/b0.json"},
                 {"label": "B1", "mode": "hpa", "paramsSha256": "d" * 64,
-                 "manifestSha256": "e" * 64, "recordsDir": "rec/b1"},
+                 "manifestSha256": "e" * 64, "recordsDir": "rec/b1",
+                 "plan": "plans/b1.json"},
             ],
         }
 
@@ -361,6 +363,233 @@ class AnalysisTest(unittest.TestCase):
         # 无效行的数值列留空，不写 0。
         tail = invalid.split("executor failed,")[1]
         self.assertTrue(tail.startswith(",,,,,"), tail)
+
+
+class ReviewP1Test(unittest.TestCase):
+    """A 在 PR #9 标记的 P1 回归测试；全部离线。"""
+
+    # ---- P1-6: scale 写 at，观测写 ts
+
+    def test_continuity_reads_scale_at_field(self):
+        """scale 的真实触发消息用 at，不是 ts；必须能读出触发时刻。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "events.jsonl").write_text(json.dumps({
+                "record": "events", "category": "scaling", "source": "scale",
+                "at": "2026-01-01T00:00:20+00:00", "service": "carts",
+                "from": 1, "to": 2, "by": "cli scale"}) + "\n", encoding="utf-8")
+            (root / "load.jsonl").write_text(json.dumps({
+                "record": "load", "windowIndex": 0, "phase": "baseline",
+                "window": {"start": "2026-01-01T00:00:00+00:00",
+                           "end": "2026-01-01T00:00:15+00:00", "valid": True},
+                "issued": 10, "completed": 10,
+                "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                            "timeout": 0, "connectError": 0}}) + "\n",
+                encoding="utf-8")
+            result = continuity.analyze(root)
+        self.assertIsNotNone(result["triggerAt"], "scale 的 at 字段没被读到")
+        self.assertIsNotNone(result["before"])
+
+    def test_manual_trigger_preferred_over_observed(self):
+        """手动触发优先于观测到的伸缩，避免误用较晚的观测时刻。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [
+                {"record": "events", "category": "scaling", "source": "kubernetes",
+                 "ts": "2026-01-01T00:00:30+00:00", "service": "carts"},
+                {"record": "events", "category": "scaling", "source": "scale",
+                 "at": "2026-01-01T00:00:20+00:00", "service": "carts"},
+            ]
+            (root / "events.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            (root / "load.jsonl").write_text(json.dumps({
+                "record": "load", "windowIndex": 0, "phase": "baseline",
+                "window": {"start": "2026-01-01T00:00:00+00:00",
+                           "end": "2026-01-01T00:00:15+00:00", "valid": True},
+                "issued": 10, "completed": 10,
+                "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                            "timeout": 0, "connectError": 0}}) + "\n",
+                encoding="utf-8")
+            result = continuity.analyze(root, service="carts")
+        self.assertEqual(result["trigger"]["source"], "scale")
+        self.assertTrue(result["triggerAt"].startswith("2026-01-01T00:00:20"))
+
+    # ---- P1-7: 采样周期错位
+
+    def test_offset_sampling_still_aligns(self):
+        """load [0,15) 对 cluster [1,16)：交集非空即算覆盖，不能全判缺失。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "load.jsonl").write_text(
+                "\n".join(json.dumps({
+                    "record": "load", "windowIndex": index, "phase": "baseline",
+                    "window": {"start": start, "end": end, "valid": True},
+                    "issued": 10, "completed": 10,
+                    "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                                "timeout": 0, "connectError": 0}})
+                    for index, (start, end) in enumerate([
+                        ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:15+00:00"),
+                        ("2026-01-01T00:00:15+00:00", "2026-01-01T00:00:30+00:00")]))
+                + "\n", encoding="utf-8")
+            (root / "cluster.jsonl").write_text(
+                "\n".join(json.dumps({
+                    "record": "cluster", "kind": "service", "service": "carts",
+                    "target": True, "ts": end,
+                    "window": {"start": start, "end": end, "valid": True},
+                    "qps": {"value": 2.0, "valid": True}})
+                    for start, end in [
+                        ("2026-01-01T00:00:01+00:00", "2026-01-01T00:00:16+00:00"),
+                        ("2026-01-01T00:00:16+00:00", "2026-01-01T00:00:31+00:00")])
+                + "\n", encoding="utf-8")
+            (root / "events.jsonl").write_text("", encoding="utf-8")
+            result = analysis.analyze(root)
+        self.assertGreater(result["alignment"]["withCluster"], 0,
+                           "错开 1 秒就判全部缺失")
+
+    def test_window_validity_independent_of_row_order(self):
+        """同一窗口的服务行与预算行有效性不同时，结论不能随行序变化。"""
+        results = []
+        for rows in (
+                [{"kind": "service", "service": "carts", "valid": True},
+                 {"kind": "budget", "valid": False, "reason": "no usage"}],
+                [{"kind": "budget", "valid": False, "reason": "no usage"},
+                 {"kind": "service", "service": "carts", "valid": True}]):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "load.jsonl").write_text(json.dumps({
+                    "record": "load", "windowIndex": 0, "phase": "baseline",
+                    "window": {"start": "2026-01-01T00:00:00+00:00",
+                               "end": "2026-01-01T00:00:15+00:00", "valid": True},
+                    "issued": 10, "completed": 10,
+                    "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                                "timeout": 0, "connectError": 0}}) + "\n",
+                    encoding="utf-8")
+                cluster = []
+                for row in rows:
+                    entry = {"record": "cluster", "ts": "2026-01-01T00:00:15+00:00",
+                             "window": {"start": "2026-01-01T00:00:00+00:00",
+                                        "end": "2026-01-01T00:00:15+00:00",
+                                        "valid": row["valid"]}}
+                    if row.get("reason"):
+                        entry["window"]["reason"] = row["reason"]
+                    if row["kind"] == "service":
+                        entry.update({"kind": "service", "service": row["service"],
+                                      "target": True, "qps": {"value": 2.0}})
+                    else:
+                        entry["kind"] = "budget"
+                    cluster.append(entry)
+                (root / "cluster.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in cluster) + "\n", encoding="utf-8")
+                (root / "events.jsonl").write_text("", encoding="utf-8")
+                results.append(analysis.analyze(root)["cluster"]["validWindows"])
+        self.assertEqual(results[0], results[1], "窗口有效性随行序变化")
+
+
+class CaptureCheckTest(unittest.TestCase):
+    """P1-2：压测采集不完整时必须报失败，不能只看退出码。"""
+
+    def _summary(self, **overrides):
+        base = {"stoppedEarly": False, "windowsPlanned": 8, "windowsWritten": 8,
+                "verification": {"consistent": True, "validWindows": 8,
+                                 "problems": []}}
+        base.update(overrides)
+        return base
+
+    def test_complete_capture_passes(self):
+        self.assertIsNone(batch._check_capture(self._summary()))
+
+    def test_zero_valid_windows_fails(self):
+        problem = batch._check_capture(self._summary(verification={
+            "consistent": True, "validWindows": 0, "problems": []}))
+        self.assertIsNotNone(problem)
+
+    def test_inconsistent_verification_fails(self):
+        problem = batch._check_capture(self._summary(verification={
+            "consistent": False, "validWindows": 3,
+            "problems": ["window 0: invalid"]}))
+        self.assertIsNotNone(problem)
+        self.assertIn("inconsistent", problem)
+
+    def test_missing_windows_fails(self):
+        self.assertIsNotNone(batch._check_capture(
+            self._summary(windowsWritten=5)))
+
+    def test_stopped_early_fails(self):
+        self.assertIsNotNone(batch._check_capture(
+            self._summary(stoppedEarly=True)))
+
+    def test_missing_summary_fails(self):
+        self.assertIsNotNone(batch._check_capture({}))
+
+
+class RetryIsolationTest(unittest.TestCase):
+    """P1-4：每次尝试用独立目录，重试不追加上一次的窗口。"""
+
+    def test_attempt_dirs_are_distinct(self):
+        output = Path("out")
+        first = batch._attempt_dir(output, "B0", 1)
+        second = batch._attempt_dir(output, "B0", 2)
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first / "records", second / "records")
+
+    def test_explicit_records_dir_wins(self):
+        run = {"recordsDir": "custom/records"}
+        self.assertEqual(batch._records_dir(run, Path("attempt")),
+                         Path("custom/records"))
+
+    def test_archive_collects_external_records(self):
+        """P1-8：外部 recordsDir 的记录要收进归档，清单才能打开。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            external = root / "external" / "records"
+            external.mkdir(parents=True)
+            (external / "load.jsonl").write_text("{}\n", encoding="utf-8")
+            (external.parent / "raw").mkdir()
+            (external.parent / "raw" / "window-0000.log").write_text(
+                "log", encoding="utf-8")
+            attempt = root / "archive" / "B0" / "attempt-1"
+            files = batch.collect_archive(attempt, external)
+        self.assertIn("records/load.jsonl", [f.replace("\\", "/") for f in files])
+        self.assertTrue(any("window-0000.log" in f for f in files))
+
+
+class DriftTest(unittest.TestCase):
+    """P1-3：manifest 取实际部署值，声明值只用于核对漂移。"""
+
+    def _record(self, manifest, label="B0"):
+        return {"label": label, "manifest": manifest}
+
+    def _manifest(self, **overrides):
+        values = {
+            "experiment_id": "E01-B0", "mode": "fixed", "version": "v1.6.3",
+            "image_digest": "sha256:" + "a" * 64, "params_sha256": "b" * 64,
+            "manifest_sha256": "c" * 64, "load_params": {"plan": "p"},
+            "node_budget": {"workers": 2}, "load_location": "pod/x",
+            "files": ["manifest.json"],
+        }
+        values.update(overrides)
+        return manifest_module.build(**values)
+
+    def test_no_drift_when_values_match(self):
+        matrix = {"conditions": {"version": "v1.6.3",
+                                 "imageDigest": "sha256:" + "a" * 64,
+                                 "loadLocation": "pod/x"}}
+        self.assertEqual(batch_drift(matrix, [self._record(self._manifest())]), [])
+
+    def test_drift_reported_with_label_and_field(self):
+        matrix = {"conditions": {"version": "v1.6.3",
+                                 "imageDigest": "sha256:" + "f" * 64,
+                                 "loadLocation": "pod/x"}}
+        problems = batch_drift(matrix, [self._record(self._manifest())])
+        self.assertTrue(problems)
+        self.assertIn("B0", problems[0])
+        self.assertIn("imageDigest", problems[0])
+
+
+def batch_drift(matrix, records):
+    """调用 __main__ 里的漂移检测（私有函数，测试内直接引用）。"""
+    from experiments.__main__ import _detect_drift
+    return _detect_drift(matrix, records)
 
 
 if __name__ == "__main__":
