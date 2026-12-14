@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from decimal import Decimal
 
+from lib.config import ConfigError
 from lib.kubernetes import effective_requests, quantity, read_resources
 
 from . import Environment, command_run, require, utc
@@ -45,6 +46,16 @@ def snapshot(env: Environment) -> dict:
         "controlUsage": usage,
         "metricsApiInstalled": bool(env.cluster.apiservice("v1beta1.metrics.k8s.io")),
     }
+
+
+def _reported_parameters(env: Environment) -> dict:
+    params = {mode: env.params(mode) for mode in ("fixed", "hpa")}
+    try:
+        params["autoscaler"] = env.params("autoscaler")
+    except ConfigError as error:
+        # A broken local B2 file must not block diagnostics or switching back to B0/B1.
+        params["autoscaler"] = {"unavailable": str(error)}
+    return params
 
 
 def budget_snapshot(env: Environment) -> dict:
@@ -96,7 +107,7 @@ def budget_snapshot(env: Environment) -> dict:
         "passed": True, "observedAt": utc().isoformat(),
         "businessQuota": quota, "controlReserved": env.control_plane["controlRequests"],
         "nodeResources": data["nodeResources"], "categories": categories,
-        "parameters": {"fixed": env.params("fixed"), "hpa": env.params("hpa"), "autoscaler": env.params("autoscaler")},
+        "parameters": _reported_parameters(env),
         "controlUsage": control_usage(env),
         "note": "Control reservation is counted once; requests budget is not actual usage. Formal parameters await S0.",
     }

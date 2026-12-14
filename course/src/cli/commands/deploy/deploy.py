@@ -1,12 +1,13 @@
 """声明式部署入口：首次安装、已有环境恢复或切换模式。"""
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 
 from lib.config import load
 from lib.kubernetes import effective_requests, quantity
 
-from . import OWNER, Environment, command_run, manifest_sha256, mode_name, require
+from . import OWNER, DeploymentError, Environment, command_run, manifest_sha256, mode_name, require
 from . import images, manifest, probes, status
 from .modes import (assert_only_owner, live_mode, metrics_available,
                     moderegistry, reservation_replicas, set_reservation, stop_controllers)
@@ -206,7 +207,23 @@ def install_baseline(env: Environment, items: Sequence[Mapping]) -> dict:
     return verify(env)
 
 
+class RolloutPending(DeploymentError):
+    """A snapshot taken while the controller is changing replica counts."""
+
+
 def verify(env: Environment) -> dict:
+    deadline = time.monotonic() + env.cluster.operation_timeout_seconds
+    while True:
+        try:
+            return _verify_once(env)
+        except RolloutPending:
+            if live_mode(env) not in ("autoscaler", "hpa") or time.monotonic() >= deadline:
+                raise
+            env.check_lease()
+            time.sleep(2)
+
+
+def _verify_once(env: Environment) -> dict:
     catalog = env.catalog()
     pods = env.cluster.get("pods", namespace=env.namespace)["items"]
     pvc = env.cluster.get("pvc", namespace=env.namespace)["items"]
@@ -224,15 +241,15 @@ def verify(env: Environment) -> dict:
             and all(claim["status"]["phase"] == "Bound" for claim in pvc), "PVCs are not bound")
     active = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")
               and pod["status"]["phase"] not in ("Succeeded", "Failed")]
-    require(all(any(condition["type"] == "Ready" and condition["status"] == "True"
-                    for condition in pod["status"].get("conditions", [])) for pod in active),
-            "Pods are not all Ready")
-    images.verify_running_images(env, load(env.image_lock_path)["images"], deployments + stateful, active)
+    ready = [pod for pod in active if any(condition["type"] == "Ready" and condition["status"] == "True"
+                                          for condition in pod["status"].get("conditions", []))]
+    images.verify_running_images(env, load(env.image_lock_path)["images"], deployments + stateful, ready)
     mode = live_mode(env)
     require(mode in ("fixed", "hpa", "autoscaler"), "Platform has incomplete or conflicting controller state")
     desired_total = 0
     fixed = env.params("fixed")["replicas"]
     hpa_params = env.params("hpa")
+    pending = []
     for workload in deployments + stateful:
         name = workload["metadata"]["name"]
         desired = workload["spec"].get("replicas", 1)
@@ -248,10 +265,13 @@ def verify(env: Environment) -> dict:
             require(desired == int(catalog.baseline_replicas[name]),
                     "Baseline replica allocation changed: " + name)
         status_obj = workload.get("status", {})
-        require(status_obj.get("observedGeneration", 0) >= workload["metadata"]["generation"]
-                and status_obj.get("replicas", 0) == desired
-                and status_obj.get("readyReplicas", 0) == desired, "Workload has not converged: " + name)
-    require(len(active) == desired_total, "Unexpected active Pods")
+        if (status_obj.get("observedGeneration", 0) < workload["metadata"]["generation"]
+                or status_obj.get("replicas", 0) != desired
+                or status_obj.get("readyReplicas", 0) != desired):
+            pending.append(name)
+    if pending or len(ready) != len(active) or len(active) != desired_total:
+        raise RolloutPending(f"Workloads have not converged: {pending}, "
+                             f"ready={len(ready)}, active={len(active)}, desired={desired_total}")
     if mode == "hpa":
         import cli.commands.deploy.modes.hpa as hpa_mode
         expected_hpas = {item["metadata"]["name"]: item["spec"] for item in hpa_mode.objects(env)}
@@ -325,6 +345,8 @@ def switch(env: Environment, target: str) -> dict:
         module.start(env)
         assert_only_owner(env, target)
         verify(env)
+        if target == "autoscaler":
+            module.verify(env)
         _record_identity(env, target, render_items)
         after = status.snapshot(env)
         return env.save("mode-after", {"passed": True, **after})  # type: ignore[return-value]

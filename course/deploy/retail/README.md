@@ -160,7 +160,7 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 策略只编辑 [params.json](../control/autoscaler/params.json)。保留标有 PROVISIONAL 的开发值直至 S0。CLI 从商城清单派生业务命名空间，去掉占位参数并生成只读挂载的 `/etc/autoscaler/config.json`。商城 `version`、`digest` 跨组可比。B2 的 `paramsSha256` 覆盖完整策略，`manifestSha256` 还覆盖 ConfigMap 与控制器 Deployment。`controllerImageDigest` 对应镜像配置，`controllerConfigSha256` 是实际 UTF-8 配置字节摘要，启动时与 `/status` 核对。
 
-相同身份重复部署保留 Pod。更新时持有 Lease，停止旧控制方，等待 Pod 退出、预留副本和配额实际收敛，再启动新控制方。启动失败后仅在确认新控制方已退出时恢复 fixed，并保留失败记录。无法确认退出时检查 `switch-failure.json` 和 `cli status`，排障后重试部署。
+相同身份重复部署保留 Pod。自动控制方可能在首轮直接扩容。CLI 在 `cluster.json` 的 `timeouts.readySeconds` 内重新核对实际与就绪副本，等待扩缩容完成。镜像、控制权或副本边界异常会直接报错。更新时持有 Lease，停止旧控制方，等待 Pod 退出、预留副本和配额实际收敛，再启动新控制方。启动失败后仅在确认新控制方已退出时恢复 fixed，并保留失败记录。无法确认退出时检查 `switch-failure.json` 和 `cli status`，排障后重试部署。
 
 从就绪的 fixed 运行 `python -B -m cli status --check --checks autoscaler` 可单独验收 B2。该项会切换控制方、校验运行身份和手动 scale 互斥，并回到 fixed 核对预留，不执行清空数据的 restore。默认八项保持原范围。
 

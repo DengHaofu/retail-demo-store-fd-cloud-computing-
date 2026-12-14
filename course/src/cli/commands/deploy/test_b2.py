@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 from cli.services.settings import ProjectSettings
 from lib.config import ConfigError, sha256_bytes
 
-from . import DeploymentError, deploy
+from . import DeploymentError, deploy, status
 from .modes import autoscaler
 
 
@@ -19,6 +19,13 @@ class ConfigTests(unittest.TestCase):
         self.params = self.settings.params("autoscaler")
         self.env.params.side_effect = lambda mode: self.params if mode == "autoscaler" else self.settings.params(mode)
         self.env.version_info.return_value = {"version": "v1", "digest": "store"}
+
+    def test_invalid_b2_file_does_not_break_baseline_reports(self):
+        self.env.params.side_effect = [{"reservationReplicas": 1}, {"minReplicas": 1}, ConfigError("bad JSON")]
+        report = status._reported_parameters(self.env)
+        self.assertEqual(report["fixed"]["reservationReplicas"], 1)
+        self.assertEqual(report["hpa"]["minReplicas"], 1)
+        self.assertEqual(report["autoscaler"]["unavailable"], "bad JSON")
 
     def test_invalid_input(self):
         for change in (lambda p: p.pop("dryRun"), lambda p: p.update(namespace="wrong"),

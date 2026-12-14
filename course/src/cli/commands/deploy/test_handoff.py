@@ -87,3 +87,33 @@ class HandoffTests(unittest.TestCase):
             with self.subTest(key=key), patch.object(deploy, "switch") as switch:
                 deploy._run(self.env, mode="autoscaler", smoke=False)
                 self.assertEqual(switch.call_count, int(key is not None))
+
+
+class ConvergenceTests(unittest.TestCase):
+    def setUp(self):
+        self.env = MagicMock()
+        self.env.cluster.operation_timeout_seconds = 90
+        self.settle = self.enterContext(patch.object(deploy.time, "sleep"))
+        self.mode = self.enterContext(patch.object(deploy, "live_mode", return_value="autoscaler"))
+        self.snapshot = self.enterContext(patch.object(deploy, "_verify_once"))
+
+    def test_first_cycle_can_scale_while_deploy_is_verifying(self):
+        self.snapshot.side_effect = [deploy.RolloutPending("carts 1/3"), {"passed": True}]
+        self.assertTrue(deploy.verify(self.env)["passed"])
+        self.settle.assert_called_once()
+        self.env.check_lease.assert_called_once()
+
+    def test_timeout_is_bounded_and_fixed_fails_immediately(self):
+        self.snapshot.side_effect = deploy.RolloutPending("carts 1/3")
+        for mode, timeout in (("autoscaler", 0), ("fixed", 90)):
+            self.mode.return_value = mode
+            self.env.cluster.operation_timeout_seconds = timeout
+            with self.subTest(mode=mode), self.assertRaises(deploy.RolloutPending):
+                deploy.verify(self.env)
+        self.settle.assert_not_called()
+
+    def test_no_retry_on_other_verification_errors(self):
+        self.snapshot.side_effect = DeploymentError("Running image drift")
+        with self.assertRaisesRegex(DeploymentError, "image drift"):
+            deploy.verify(self.env)
+        self.settle.assert_not_called()

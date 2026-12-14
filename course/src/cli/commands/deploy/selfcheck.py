@@ -120,7 +120,7 @@ def check_ownership(env: Environment) -> dict:
     return {"passed": True,
             "sequence": ["fixed", "fixed", "hpa", "hpa", "autoscaler rejected preserving hpa",
                          "concurrent fixed rejected", "fixed"],
-            "b2PreflightRejection": missing}
+            "b2Dependency": missing}
 
 
 def check_shared(env: Environment) -> dict:
