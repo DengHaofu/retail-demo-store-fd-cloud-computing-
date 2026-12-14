@@ -76,7 +76,7 @@ python -B -m cli scale --service carts --replicas 1
 # 切换控制方
 python -B -m cli deploy hpa
 python -B -m cli deploy fixed
-python -B -m cli deploy autoscaler   # T03 未交付时必须在停旧控制方之前失败
+python -B -m cli deploy autoscaler   # 需同时检出 T03 控制器实现
 
 # 停止与恢复
 python -B -m cli stop
@@ -152,11 +152,17 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 ## B2 交接契约
 
-平台部署受限的 ServiceAccount/RBAC：读取节点、Pod 和资源指标；仅允许修改两个目标 Deployment 的 scale。T03 交付单进程、单副本、Recreate 的真实控制器镜像和部署描述，由 [实验台参数](../lab/control-plane.json) 的 `controller` 接入；入口仍为公开的 `autoscaler.main start --config ...`。控制器以集群内运行为默认：ServiceAccount 访问 API、配置经 ConfigMap 挂载、暴露 `/healthz`、`/readyz`、`/status`、`/metrics`，收到 `SIGTERM` 先停决策再退出。
+平台部署受限的 ServiceAccount/RBAC：读取节点、Pod 和资源指标；仅允许修改两个目标 Deployment 的 scale。A 维护镜像构建和单副本 Recreate 部署模板，C 交付控制器源码与策略，由 [实验台参数](../lab/control-plane.json) 的 `controller` 接入；入口仍为公开的 `autoscaler.main start --config ...`。控制器以集群内运行为默认：ServiceAccount 访问 API、配置经 ConfigMap 挂载、暴露 `/healthz`、`/readyz`、`/status`、`/metrics`，收到 `SIGTERM` 先停决策再退出。
 
 `cli deploy autoscaler` 在停止旧控制方之前执行 B2 预检：清单身份、单副本 Recreate、单进程容器、SA、公开入口、版本化镜像、与占位相同的 requests、内存 limit、SIGTERM 契约、镜像 ID 与工作节点存在性、服务端 dry-run。任一不满足即失败并保留当前模式。控制器必须确认 `SIGTERM-quiesce-before-exit`；平台停止时等待真实 Pod 退出，不能以期望副本为零代替停止确认。
 
-默认 `controller=null`（[实验台参数](../lab/control-plane.json)），此时切换 B2 会在停止原控制方之前失败，保留当前 fixed/hpa。真实 B2 控制器和联调仍由 T03 提供；离线契约测试、RBAC 或占位组件均不计作真实 B2 运行通过。
+在包含 T03 实现的检出中，从 `course/src` 运行 `python -B -m cli deploy autoscaler`。首次构建需要可用的 Docker BuildKit 和锁定的 Python 3.12 slim 基础镜像。CLI 用源码、Dockerfile 和镜像锁的摘要标记 linux/amd64 镜像，核对两个 worker 的配置摘要，按需导入。fixed 和 hpa 可独立部署。只有骨架时无法通过镜像内的配置解析预检。
+
+策略只编辑 [params.json](../control/autoscaler/params.json)。保留标有 PROVISIONAL 的开发值直至 S0。CLI 从商城清单派生业务命名空间，去掉占位参数并生成只读挂载的 `/etc/autoscaler/config.json`。商城 `version`、`digest` 跨组可比。B2 的 `paramsSha256` 覆盖完整策略，`manifestSha256` 还覆盖 ConfigMap 与控制器 Deployment。`controllerImageDigest` 对应镜像配置，`controllerConfigSha256` 是实际 UTF-8 配置字节摘要，启动时与 `/status` 核对。
+
+相同身份重复部署保留 Pod。更新时持有 Lease，停止旧控制方，等待 Pod 退出、预留副本和配额实际收敛，再启动新控制方。启动失败后仅在确认新控制方已退出时恢复 fixed，并保留失败记录。无法确认退出时检查 `switch-failure.json` 和 `cli status`，排障后重试部署。
+
+从就绪的 fixed 运行 `python -B -m cli status --check --checks autoscaler` 可单独验收 B2。该项会切换控制方、校验运行身份和手动 scale 互斥，并回到 fixed 核对预留，不执行清空数据的 restore。默认八项保持原范围。
 
 ## 证据与范围
 

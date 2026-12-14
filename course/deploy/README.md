@@ -21,7 +21,8 @@
 | `lab/metrics.json` | Metrics Server 版本、镜像、清单摘要、采集参数 | 控制面命名 |
 | `lab/metrics-server.yaml` | 官方 Metrics Server 清单原件 | 本地参数 |
 | `control/targets.json` | 伸缩目标（实验策略） | K8s 对象定义 |
-| `control/<mode>/params.json` | fixed/HPA/autoscaler 的副本与预留策略 | K8s 对象定义 |
+| `control/<mode>/params.json` | fixed/HPA/autoscaler 的策略与预留 | K8s 对象定义 |
+| `control/autoscaler/` | B2 Deployment、Dockerfile、基础镜像锁与开发策略参数 | 本地构建产物 |
 
 原则：**谁生成对象，谁拥有 placement 与 budget 参数。** 商城对象由 Kustomize 生成，所以 namespace、quota、镜像、副本、资源、生命周期都在 `retail/overlays/local/`；控制面对象由代码生成，所以控制命名空间、控制配额、Lease、Metrics Server 参数在 `lab/`。
 
@@ -55,7 +56,7 @@
 ```
 
 - `index.json` 内的路径都相对 `course/deploy/` 解析，`cli.services.settings.ProjectSettings.resolve()` 是唯一解析入口，部署 Environment 委托调用。
-- `lab/metrics.json` 的 `manifest`、未来 T03 的 `controller.manifest` 同样相对 `course/deploy/`。
+- `lab/metrics.json` 的 `manifest`、`controller.manifest`、`controller.imageLock` 同样相对 `course/deploy/`。
 - `cluster.json` 内部的 `workspace`/`kind` 路径是 course 根相对，这是外部集群 skill 的约定，不在本目录改写。
 
 ## 3. 商城对象从哪里来
@@ -99,7 +100,7 @@
 只有三条跨域依赖，均显式校验：
 
 1. `control/<mode>/params.json` 的 `reservationReplicas` → `lab` 的 `capacity-reservation` 副本；
-2. `lab/control-plane.json` 的 `controller` → T03 控制器清单（`null` 表示未交付，`deploy autoscaler` 必须在停旧控制方前失败）；
+2. `lab/control-plane.json` 的 `controller` → [B2 部署模板和镜像锁](control/autoscaler/)，接入规则见[商城部署](retail/README.md#b2-交接契约)；
 3. `control/targets.json` → HPA 数量、RBAC 的 `deployments/scale` resourceNames、fixed 参数键集合。
 
 ## 6. 校验与命令

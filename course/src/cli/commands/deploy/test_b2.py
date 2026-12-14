@@ -32,7 +32,9 @@ class ConfigTests(unittest.TestCase):
                 autoscaler.runtime_config(self.env, params)
 
     def identity(self, digest="image", label="a"):
-        container = {"command": ["python", "-B", "-m", "autoscaler.main"], "imagePullPolicy": "Never",
+        container = {"name": "autoscaler", "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http"}},
+                     "readinessProbe": {"httpGet": {"path": "/readyz", "port": "http"}},
+                     "command": ["python", "-B", "-m", "autoscaler.main"], "imagePullPolicy": "Never",
                      "args": ["start", "--config", "/etc/autoscaler/config.json"],
                      "volumeMounts": [{"name": "config", "mountPath": "/etc/autoscaler", "readOnly": True}]}
         pod = {"containers": [container], "terminationGracePeriodSeconds": 60, "automountServiceAccountToken": True,
@@ -61,6 +63,14 @@ class ConfigTests(unittest.TestCase):
         changed = self.identity()
         for key in ("paramsSha256", "controllerConfigSha256", "manifestSha256"):
             self.assertNotEqual(changed[key], original[key])
+
+    def test_rejects_extra_write_grants(self):
+        rule = {"apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["patch"]}
+        for names in ([], ["catalog"], ["catalog", "carts", "orders"]):
+            rule["resourceNames"] = names
+            self.env.cluster.run.return_value = json.dumps({"status": {"resourceRules": [rule]}})
+            with self.subTest(names=names), self.assertRaises(DeploymentError):
+                autoscaler.check_access(self.env)
 
     def test_budget_mismatch(self):
         self.identity()

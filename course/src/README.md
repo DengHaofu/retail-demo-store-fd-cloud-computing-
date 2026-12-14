@@ -19,7 +19,7 @@ CLI 只提供可组合的命令，不判断实验该怎么跑；批量评测是 
 
 | 包 | 角色 | 入口 | 依赖方向 | 状态 |
 | --- | --- | --- | --- | --- |
-| `lib/` | 共用技术能力，宿主与集群通用 | 被导入 | 只用标准库 | `kubernetes`/`config`/`storage`/`metrics` 已实现；`incluster` 待 C |
+| `lib/` | 共用技术能力，宿主与集群通用 | 被导入 | 只用标准库 | `kubernetes`/`config`/`storage`/`metrics` 已实现；`incluster` 由 A 维护 |
 | `cli/` | 命令行入口：部署、伸缩、观测、查询、压测 | `python -m cli` | `lib` | `deploy` 系列已实现；`query`/`observe`/`load` 已实现（B） |
 | `autoscaler/` | `deploy autoscaler` 的集群内控制器 | `main.py` | `core`/`ports`，`adapters` 接 `lib` | 骨架 |
 | `experiments/` | 批量评测编排与归档 | `python -m experiments` | `lib` + subprocess 调 `cli` | 骨架 |
@@ -83,7 +83,7 @@ settings 是项目配置唯一解析入口，按需读取 index 指向的配置�
 lib/
 ├─ kubernetes/     唯一集群访问入口
 │  ├─ client.py    宿主传输：Cluster（读取/apply/exec/scale/等待）、资源读取与 scale
-│  ├─ incluster.py 集群传输：ServiceAccount 直连 API（待 C 接入控制器）
+│  ├─ incluster.py 集群传输：ServiceAccount 直连 API（逐请求读取 token，验证 CA）
 │  └─ __init__.py  公开 Cluster 与资源账目函数
 ├─ metrics/        指标取数：metrics-server 与 app /metrics（B 维护）
 ├─ storage/        记录读写：原子 JSON 写入与严格读取
@@ -104,6 +104,7 @@ cli/
 ├─ output.py           单 JSON、退出码、证据路径
 ├─ commands/           命令流程层（子包不得互相导入）
 │  ├─ deploy/          部署、停止、恢复、状态、单服务副本
+│  │  ├─ controller_image.py  B2 源码摘要、镜像构建、导入与校验
 │  │  ├─ deploy.py        安装或切换模式（deploy fixed/hpa/autoscaler）
 │  │  ├─ manifest.py      清单渲染与对象目录（Kustomize → 派生集合/卷/镜像）
 │  │  ├─ images.py        镜像准备（deploy 内部步骤）
@@ -173,7 +174,7 @@ cli/
 - 内部切换在写入 `mode-after` 快照前更新目标模式的完整身份。`status` 使用集群记录的部署身份。重复部署 HPA 时，身份相同就保留控制器并核验运行状态，身份变化则重新应用。
 - `deploy` 是声明式入口：首次执行安装商城；已有环境同一模式执行幂等恢复，不同模式则先校验目标、停旧控制方、应用固定基线并启动新模式；收尾都断言只有一个副本控制方。
 - `scale` 只改一个已登记业务服务的副本数，要求当前是 fixed 模式且没有 HPA、没有控制器在跑；它不改模式、不改参数文件，也不与 `deploy` 并发。
-- `status --check` 是破坏性验收套件（会切模式、压两条 HPA 负载、重启节点并清空业务数据），不是只读探针；排错后可用 `--checks` 只重跑受影响项。`--checks restart-desktop` 是显式的宿主级检查，默认不包含。
+- `status --check` 是破坏性验收套件（会切模式、压两条 HPA 负载、重启节点并清空业务数据），不是只读探针；排错后可用 `--checks` 只重跑受影响项。`--checks restart-desktop` 和 `--checks autoscaler` 各自单独执行。后者从 fixed 切入真实 B2 并恢复 fixed，保留业务数据。见 [B2 交接契约](../deploy/retail/README.md#b2-交接契约)。
 
 **部署资产**在源码树外：
 
@@ -190,7 +191,7 @@ course/deploy/
    ├─ targets.json             伸缩目标（实验策略）
    ├─ fixed/params.json        固定副本数、预留副本
    ├─ hpa/params.json          HPA 参数、预留副本
-   └─ autoscaler/params.json   预留副本；控制器清单由 lab/control-plane.json 的 controller 指向 T03 交付物
+   └─ autoscaler/             params.json、deployment.yaml、Dockerfile、image.lock.json
 ```
 
 商城对象以 `retail/overlays/local` 的 Kustomize 渲染结果为准：namespace、配额、业务/后端集合、PVC claim、镜像与基础副本都由渲染结果派生；`control/targets.json` 只登记实验用的伸缩目标，不定义 K8s 对象。控制命名空间、控制预算、Lease 与 Metrics Server 参数在 `lab/`，由代码生成对象时使用。分层与调参入口见[部署配置总纲](../deploy/README.md)。
@@ -233,7 +234,7 @@ autoscaler/
 - **集群内优先**：默认走集群内传输（ServiceAccount 直连 API），配置从 ConfigMap 或环境变量读，不从命令行参数读；宿主 kubectl 传输只用于 CLI 与开发调试。暴露 `/healthz`、`/readyz`、`/status`、`/metrics`；收到 `SIGTERM` 先停决策、等在途写完再退出。
 - **运行形态**：正式实验作为同集群单副本（Recreate）容量控制微服务（TEAM.md A09），部署与更新期间保证只有一个实例写目标副本数；`stop`/`status` 只作为宿主调试入口，不是集群内的运维方式。
 - **可观测**：每个周期的决策以 JSONL 输出到 stdout，由 `observe` 归一为 `events` 中的伸缩触发与决策记录；控制器不自己写实验证据目录。
-- **与 CLI 的关系**：`deploy autoscaler` 安装或切换控制器清单，`stop` 先停控制器，`observe` 采集其决策与 `/metrics`；控制器的部署与启停都经 `cli`，它自己不部署、不写实验产物。
+- **与 CLI 的关系**：`deploy autoscaler` 安装或切换控制器清单，`stop` 先停控制器，`observe` 从日志采集决策，`status` 经 Pod 代理核对健康、最近周期与实际配置摘要；控制器的部署与启停都经 `cli`，它自己不部署、不写实验产物。
 - **边界**：不做全局最优求解、不预测、不改 Pod 资源规格；冲突规则保持确定性、可回溯。
 
 ## 5. experiments
@@ -304,7 +305,7 @@ experiments/
 
 | 包 | 状态 | 说明 |
 | --- | --- | --- |
-| `lib/kubernetes` | 已实现（宿主侧） | `Cluster` 覆盖 kubectl 读取/apply/exec/scale/等待；`read_resources`/`scale_deployment` 保留；in-cluster 传输仍为接口，待 C 接入 |
+| `lib/kubernetes` | 已实现 | `Cluster` 覆盖 kubectl 读取/apply/exec/scale/等待；`read_resources`/`scale_deployment` 保留；`incluster.request` 支持 `timeout`、JSON Merge Patch 和 ServiceAccount 轮换 |
 | `lib/metrics` | 已实现 | Prometheus 文本解析/筛选、metrics-server 用量、逐 Pod 应用计数抓取；口径见 T02 字段字典 |
 | `lib/storage` | 已实现 | 原子 JSON 写入与严格读取；JSONL 追加/严格读取（B） |
 | `lib/config` | 已实现 | 加载、必填校验、sha256、params/manifest 摘要 |
@@ -312,7 +313,7 @@ experiments/
 | `cli/commands/query` | 已实现 | 服务级、Pod 级只读视图与事件流；只读会话由 `services.runtime.Session` 组装 |
 | `cli/commands/observe` | 已实现 | 前台采样写 cluster/events 记录，收尾导出 summary.json |
 | `cli/commands/load` | 已实现 | 计划驱动的分阶段负载（集群内 Node 执行器），写 load.jsonl 与 load-summary.json |
-| `autoscaler` | 骨架 | 包已按集群内形态建立；决策、循环、适配器、`/status` 待实现 |
+| `autoscaler` | 骨架 | 真实实现见 #11。A 侧镜像、配置与部署可用，合并时由 C 删除候选传输和旧配置，并将 requestTimeoutSeconds 传入适配器 |
 | `experiments` | 骨架 | 入口与 batch/manifest/continuity/analysis 接口已建；实现待补 |
 
 ### B. 起步命令

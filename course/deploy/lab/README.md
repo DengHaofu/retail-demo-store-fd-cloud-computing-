@@ -19,7 +19,7 @@
 - `control-plane.json` 与 `metrics.json` 的键在 `cli` 启动时校验，缺键即失败；`cli` 只读本目录，不写。
 - `controlRequests` 是**一个数三处用**：`retail-control` 的控制配额、占位 Deployment 的 requests/limits、T03 控制器必须复用的 requests。改动需三处一致，`cli deploy autoscaler` 会断言相等。
 - `controlQuotaName` 是控制配额的唯一名字来源，代码不再硬编码 `control-budget`。
-- 模式相关的副本数（含 `reservationReplicas`）不在本目录；`controller=null` 表示 T03 未交付，`cli deploy autoscaler` 会在停止旧控制方之前失败。
+- `controller` 登记部署模板、镜像锁与停止契约。副本和策略参数见 [params.json](../control/autoscaler/params.json)。B2 先等占位 Pod 退出、配额用量归零，再启动控制器。切出时先确认控制器退出，再恢复占位。切换失败的恢复规则见 [B2 交接契约](../retail/README.md#b2-交接契约)。
 - `metrics` 记录版本与来源：`version`、`manifestUrl` 供追溯，实际校验只看 `manifestSha256`；改动清单必须同步摘要，否则 `cli` 启动即失败。
 - `metrics-server.yaml` 保留官方原件，不写成 Kustomize 覆盖：安装时由 `cli` 在内存中改写控制平面节点选择、镜像本地引用与采集参数后再 apply，节点名来自 `cluster.json`，静态 patch 表达不了。
 - 本目录的清单路径与 `clusterConfig`/`overlay`/`control.params` 一样写 `course/deploy/` 相对路径；`cluster.json` 内部的路径是 course 根相对，属于集群 skill 的约定。

@@ -12,6 +12,11 @@ from lib.kubernetes.images import archive_config_digests
 from . import SRC_ROOT, Environment, require
 from . import images
 
+# Include the package initializers required by Python, but no host image,
+# storage or config tooling. Keep this aligned with the T03 adapter imports.
+_RUNTIME_LIB = {"lib/__init__.py", "lib/kubernetes/__init__.py", "lib/kubernetes/client.py",
+                "lib/kubernetes/incluster.py", "lib/metrics/__init__.py"}
+
 
 def build_inputs(src: Path, dockerfile: Path, lock: dict) -> tuple[str, dict[str, bytes]]:
     """Whitelist package code only. Never send the checkout or a kubeconfig to Docker."""
@@ -19,6 +24,8 @@ def build_inputs(src: Path, dockerfile: Path, lock: dict) -> tuple[str, dict[str
     for package in ("autoscaler", "lib"):
         for path in sorted((src / package).rglob("*.py")):
             rel = path.relative_to(src)
+            if package == "lib" and rel.as_posix() not in _RUNTIME_LIB:
+                continue
             if path.name.startswith("test_") or not all(part.isidentifier() for part in rel.with_suffix("").parts):
                 continue
             if any(part in ("tests", "private", "__pycache__") for part in rel.parts):
@@ -27,6 +34,8 @@ def build_inputs(src: Path, dockerfile: Path, lock: dict) -> tuple[str, dict[str
             files["app/" + rel.as_posix()] = path.read_bytes()
     require("app/autoscaler/main.py" in files and "app/lib/kubernetes/incluster.py" in files,
             "Missing controller or in-cluster transport")
+    # Match the repository's LF checkout even in a pre-existing Windows tree.
+    files = {name: data.replace(b"\r\n", b"\n") for name, data in files.items()}
     hashes = {name: sha256_bytes(data) for name, data in files.items()}
     return sha256_bytes(canonical_json([lock, hashes]).encode()), files
 
@@ -34,6 +43,7 @@ def build_inputs(src: Path, dockerfile: Path, lock: dict) -> tuple[str, dict[str
 def prepare(env: Environment, config: dict) -> dict:
     lock_path = env.resolve(config["imageLock"])
     lock = load(lock_path)
+    require(set(lock) == {"repository", "platform", "baseImage"}, "Unexpected B2 image lock fields")
     platform, base = lock["platform"], lock["baseImage"]
     require(platform == env.cluster_config["docker"]["platform"] == "linux/amd64", "B2 requires linux/amd64")
     require(re.fullmatch(r"docker.io/library/python:3\.12-slim@sha256:[0-9a-f]{64}", base),

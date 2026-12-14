@@ -1,5 +1,6 @@
 """B2 image inputs and import checks, no Docker daemon required."""
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,23 @@ class ControllerImageTests(unittest.TestCase):
             df.write_bytes(self.dockerfile.read_bytes() + b"\n")
             self.assertNotEqual(digest, controller_image.build_inputs(SRC_ROOT, df, self.inputs)[0])
 
+    def test_only_runtime_sources_affect_image_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory)
+            for package in ("autoscaler", "lib"):
+                shutil.copytree(SRC_ROOT / package, src / package, ignore=shutil.ignore_patterns("__pycache__"))
+            def digest():
+                return controller_image.build_inputs(src, self.dockerfile, self.inputs)[0]
+            before = digest()
+            entry = src / "autoscaler/main.py"
+            entry.write_bytes(entry.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            self.assertEqual(digest(), before)
+            (src / "lib/kubernetes/images.py").write_text("# unrelated host code")
+            (src / "autoscaler/test_local.py").write_text("# unit test")
+            self.assertEqual(digest(), before)
+            (src / "autoscaler/main.py").write_text("# new controller")
+            self.assertNotEqual(digest(), before)
+
     def test_cache_and_import_validation(self):
         sha = "1" * 64
         ref = self.inputs["repository"] + ":" + sha
@@ -37,7 +55,7 @@ class ControllerImageTests(unittest.TestCase):
             "Config": {"Labels": {"course.retail/source": sha}}}])
         with patch.object(controller_image, "build_inputs", return_value=(sha, {})), \
              patch.object(controller_image, "archive_config_digests", return_value={ref: digest}), \
-             patch.object(controller_image.images, "_node_images_ready", side_effect=[True, False, False, True]):
+             patch.object(controller_image.images, "_node_images_ready", side_effect=[True, False, False, True, False, False]):
             config = {"imageLock": "lock"}
             self.assertEqual(controller_image.prepare(env, config)["configDigest"], digest)
             env.kind_load.assert_not_called()
@@ -47,3 +65,5 @@ class ControllerImageTests(unittest.TestCase):
             env.kind_load.return_value = {ref: digest}
             controller_image.prepare(env, config)
             self.assertEqual(env.kind_load.call_count, 2)
+            with self.assertRaisesRegex(DeploymentError, "mismatch on worker"):
+                controller_image.prepare(env, config)
