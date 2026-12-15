@@ -22,10 +22,14 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from threading import Event
+
+from experiments import observation
 
 #: CLI 契约退出码（见 ``cli/output.py``）：0 成功、1 运行失败、2 用法错误。
 EXIT_OK = 0
@@ -34,7 +38,7 @@ EXIT_USAGE = 2
 #: 矩阵必填字段；``mode`` 属于每条 run，不在顶层。
 MATRIX_FIELDS: tuple[str, ...] = ("experimentId", "runs")
 
-#: 观测在压测前需要先跑满的窗口数，保证基线窗口可用。
+#: 首轮完整采样的等待上限。
 OBSERVE_WARMUP_SECONDS = 20.0
 
 #: 观测收尾等待上限，避免压测结束后长时间挂着。
@@ -123,12 +127,52 @@ def load_matrix(path: Path) -> Mapping[str, object]:
     return data
 
 
+class ObservationError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _check_observer(process: subprocess.Popen, stop: Event) -> None:
+    if stop.is_set():
+        raise ObservationError("cancelled", "stop requested")
+    code = process.poll()
+    if code is not None:
+        raise ObservationError("observe_exited", f"observe exited before stop (exit {code})")
+
+
+def _watch_load(command: list[str], cwd: Path | None, timeout: float,
+                observer: subprocess.Popen, stop: Event) -> subprocess.CompletedProcess:
+    """等待压测时同时监视观测。communicate 可在超时后续读，不让管道写满。"""
+    _check_observer(observer, stop)
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace") as process:
+        try:
+            while True:
+                _check_observer(observer, stop)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                _check_observer(observer, stop)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def invoke_cli(
     argv: Sequence[str],
     *,
     timeout: float,
     cwd: Path | None = None,
     stop_event: Event | None = None,
+    observer: subprocess.Popen | None = None,
 ) -> Mapping[str, object]:
     """执行一条 CLI 命令并返回其 JSON 结果。
 
@@ -142,16 +186,16 @@ def invoke_cli(
     command = [sys.executable, "-B", "-m", "cli", *[str(item) for item in argv]]
     result: dict[str, object] = {"argv": list(argv)}
     try:
-        completed = subprocess.run(
-            command,
-            cwd=str(cwd) if cwd else None,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
+        if observer is not None:
+            completed = _watch_load(command, cwd, timeout, observer, stop_event or Event())
+        else:
+            completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=timeout,
+                                       check=False)
+    except ObservationError as error:
+        result.update({"ok": False, "exitCode": None,
+                       "error": {"code": error.code, "step": "observe", "message": str(error)}})
+        return result
     except subprocess.TimeoutExpired:
         result.update({"ok": False, "exitCode": None,
                        "error": {"code": "timeout",
@@ -263,6 +307,10 @@ def _run_once(
         return {"ok": False,
                 "error": {"code": "invalid_matrix",
                           "message": "recordsDir is required without --output-dir"}}
+    records_dir = records_dir.resolve()
+    if records_dir.exists() and (not records_dir.is_dir() or any(records_dir.iterdir())):
+        return {"ok": False, "error": {"code": "records_in_use",
+                                       "message": f"refusing to reuse records: {records_dir}"}}
     steps: list[dict[str, object]] = []
 
     # 1. 恢复业务初态：三组必须从同一个空数据状态开始。
@@ -283,145 +331,101 @@ def _run_once(
                 "error": _with_step(deploy.get("error"), "deploy")}
     deployed = dict(deploy.get("stdout") or {})
 
-    # 3. 观测与压测并行：观测必须先跑起来并产出基线，否则压测期间没有集群侧证据。
-    plan = str(run["plan"])
-    Path(records_dir).mkdir(parents=True, exist_ok=True)
-    observe = _start_observe(records_dir, cwd=cwd)
-    if observe is None:
-        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
-                "error": {"code": "observe_failed",
-                          "message": "cannot start cli observe"}}
-    steps.append({"step": "observe", "argv": ["observe"], "started": True})
-    # 等观测写出第一个 cluster 窗口再发压：观测若在基线阶段就失败
-    # （例如 baseline_failed），此时压测还没开始，可以直接判失败。
-    baseline_problem = _wait_observe_baseline(records_dir, observe)
-    if baseline_problem:
-        stopped = _stop_observe(observe)
-        steps.append({"step": "observe-stop", **stopped})
-        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
-                "deployed": deployed,
-                "error": {"code": "observe_baseline_failed",
-                          "message": baseline_problem}}
-    load: Mapping[str, object] = {}
-    try:
-        load = invoke_cli(("load", "run", "--plan", plan,
-                           "--records-dir", str(records_dir)),
-                          timeout=timeout, cwd=cwd, stop_event=stop_event)
-    finally:
-        stopped = _stop_observe(observe)
-        steps.append({"step": "observe-stop", **stopped})
-    steps.append({"step": "load", **load})
-    if not load.get("ok"):
-        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
-                "deployed": deployed, "error": _with_step(load.get("error"), "load")}
+    # 3. 启动和回收观测，保留部署身份与各步骤的诊断信息。
+    outcome = _capture(str(run["plan"]), records_dir, steps, cwd=cwd, timeout=timeout,
+                       stop_event=stop_event)
+    return {"steps": steps, "recordsDir": str(records_dir), "deployed": deployed, **outcome}
 
-    # 4. 采集完整性校验：压测窗口、观测采样与 verification 都要看。
-    summary = (load.get("stdout") or {}).get("summary") or {}
-    problem = _check_capture(summary) or _check_observe_coverage(records_dir, summary)
+
+def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | None,
+             timeout: float, stop_event: Event) -> dict[str, object]:
+    """在同一个 try/finally 中管理基线、压测和尾窗，任何阶段退出都回收观测。"""
+    result: dict[str, object] = {}
+    records_dir.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-B", "-m", "cli", "observe", "--records-dir", str(records_dir)]
+    # 长时间采样会写诊断日志，使用临时文件避免无人读取的 stderr 管道阻塞。
+    with tempfile.TemporaryFile() as diagnostics:
+        try:
+            observer = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL,
+                                        stderr=diagnostics)
+        except OSError as error:
+            return {**result, "ok": False, "error": {"code": "observe_failed",
+                                                     "message": str(error)}}
+        try:
+            steps.append({"step": "observe", "argv": command[4:], "started": True})
+            targets = _wait_baseline(records_dir, observer, stop_event)
+            load = invoke_cli(("load", "run", "--plan", plan, "--records-dir", str(records_dir)),
+                              timeout=timeout, cwd=cwd, stop_event=stop_event, observer=observer)
+            steps.append({"step": "load", **load})
+            if not load.get("ok"):
+                return {**result, "ok": False, "error": _with_step(load.get("error"), "load")}
+            summary = (load.get("stdout") or {}).get("summary") or {}
+            result["capture"] = _capture_facts(summary)
+            problem = _check_capture(summary)
+            if problem:
+                raise ObservationError("capture_incomplete", problem)
+            windows = observation.load_windows(records_dir, summary["windowsWritten"])
+            _wait_tail(records_dir, observer, stop_event, windows[-1][1])
+        except ObservationError as error:
+            return {**result, "ok": False, "error": {"code": error.code, "message": str(error)}}
+        except (ValueError, OSError) as error:
+            return {**result, "ok": False, "error": {"code": "capture_incomplete",
+                                                     "message": str(error)}}
+        finally:
+            stopped = _stop_observe(observer)
+            diagnostics.seek(0)
+            stopped["stderrTail"] = diagnostics.read().decode("utf-8", "replace").splitlines()[-10:]
+            steps.append({"step": "observe-stop", **stopped})
+
+    # 进程已回收，严格读取最终记录，不能用基线或无效行代替压测证据。
+    if stop_event.is_set():
+        return {**result, "ok": False, "error": {"code": "cancelled", "message": "stop requested"}}
+    if not stopped["ok"]:
+        return {**result, "ok": False, "error": {"code": "observe_failed",
+                                                 "message": stopped["message"]}}
+    try:
+        problem = observation.check_coverage(observation.samples(records_dir), targets, windows)
+    except (OSError, ValueError) as error:
+        problem = str(error)
     if problem:
-        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
-                "deployed": deployed, "capture": _capture_facts(summary),
-                "error": {"code": "capture_incomplete", "message": problem}}
-    return {"ok": True, "steps": steps, "recordsDir": str(records_dir),
-            "deployed": deployed, "capture": _capture_facts(summary),
-            "plan": plan}
+        return {**result, "ok": False, "error": {"code": "capture_incomplete", "message": problem}}
+    return {**result, "ok": True, "plan": plan}
 
 
-def _wait_observe_baseline(
-    records_dir: Path,
-    process: subprocess.Popen,
-    *,
-    timeout: float = OBSERVE_WARMUP_SECONDS,
-) -> str | None:
-    """等观测写出第一个 cluster 窗口；观测提前退出或超时返回原因。
-
-    压测前必须先有基线采样，否则压测期间没有集群侧证据可比对。观测进程若在
-    这个阶段就退出（例如 ``baseline_failed``），直接返回失败，压测不启动。
-    """
-    cluster_path = Path(records_dir) / "cluster.jsonl"
-    deadline = time.monotonic() + timeout
+def _wait_baseline(records: Path, process: subprocess.Popen, stop: Event) -> set[str]:
+    deadline = time.monotonic() + OBSERVE_WARMUP_SECONDS
     while time.monotonic() < deadline:
-        if _has_cluster_window(cluster_path):
-            return None
-        code = process.poll()
-        if code is not None:
-            stderr = ""
-            try:
-                stderr = (process.stderr.read() or "") if process.stderr else ""
-            except (OSError, ValueError):
-                stderr = ""
-            tail = " ".join(stderr.strip().splitlines()[-3:])
-            return f"observe exited with {code} before baseline: {tail}".strip()
-        time.sleep(0.5)
-    return f"observe produced no cluster window within {timeout:g}s"
+        _check_observer(process, stop)
+        try:
+            targets = observation.baseline(observation.samples(records))
+        except ValueError:
+            # 采样正在追加最后一行。收尾后会严格重读。
+            targets = set()
+        if targets:
+            _check_observer(process, stop)
+            return targets
+        stop.wait(0.2)
+    raise ObservationError("observe_baseline_failed", "no complete target/pod/budget baseline")
 
 
-def _has_cluster_window(path: Path) -> bool:
-    """cluster.jsonl 里是否已有一条带窗口的记录。"""
-    try:
-        with Path(path).open("r", encoding="utf-8") as stream:
-            for line in stream:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    row = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict) and row.get("window"):
-                    return True
-    except OSError:
-        return False
-    return False
-
-
-def _check_observe_coverage(
-    records_dir: Path,
-    summary: Mapping[str, object],
-) -> str | None:
-    """核对观测是否覆盖了压测时段的服务、Pod 与预算采样。
-
-    采样完整但没有伸缩事件是正常的（负载不足以触发扩容），所以这里只看
-    窗口覆盖与必要记录类别，不要求出现 scaling 事件。
-    """
-    cluster_path = Path(records_dir) / "cluster.jsonl"
-    kinds: set[str] = set()
-    windows = 0
-    valid_windows = 0
-    try:
-        with cluster_path.open("r", encoding="utf-8") as stream:
-            for line in stream:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    row = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                if row.get("kind"):
-                    kinds.add(str(row["kind"]))
-                window = row.get("window") or {}
-                if window:
-                    windows += 1
-                    if window.get("valid"):
-                        valid_windows += 1
-    except OSError:
-        return "observe produced no cluster.jsonl"
-
-    if windows == 0:
-        return "observe recorded no cluster window"
-    if valid_windows == 0:
-        return "observe recorded no valid cluster window"
-    missing = {"service", "budget"} - kinds
-    if missing:
-        return "observe missing record kinds: " + ", ".join(sorted(missing))
-    # 压测时段内应有观测采样：cluster 记录的时间范围要覆盖 load 窗口。
-    load_windows = summary.get("windowsWritten") or 0
-    if not load_windows:
-        return "load wrote no window"
-    return None
+def _wait_tail(records: Path, process: subprocess.Popen, stop: Event, end: datetime) -> None:
+    """采样区间在下一轮落盘。给尾窗一次有界等待，最终按实际交集验收。"""
+    deadline = time.monotonic() + OBSERVE_DRAIN_SECONDS
+    cluster = records / "cluster.jsonl"
+    previous_size = -1
+    while time.monotonic() < deadline:
+        _check_observer(process, stop)
+        size = cluster.stat().st_size
+        if size == previous_size:
+            stop.wait(0.2)
+            continue
+        previous_size = size
+        try:
+            if any(tick.budget and tick.end >= end for tick in observation.samples(records)):
+                return
+        except ValueError:
+            pass
+        stop.wait(0.2)
 
 
 def _records_dir(run: Mapping[str, object], attempt_dir: Path | None) -> Path | None:
@@ -445,7 +449,7 @@ def _with_step(error: object, step: str) -> dict[str, object]:
     """在 CLI 错误上标注是哪一步失败，便于定位。"""
     payload = dict(error) if isinstance(error, Mapping) else {
         "code": "step_failed", "message": str(error)}
-    payload["step"] = step
+    payload.setdefault("step", step)
     return payload
 
 
@@ -487,43 +491,18 @@ def _check_capture(summary: Mapping[str, object]) -> str | None:
     return None
 
 
-def _start_observe(records_dir: Path, *, cwd: Path | None) -> subprocess.Popen | None:
-    """启动前台观测子进程；由本层持有，压测结束后收尾。"""
-    command = [sys.executable, "-B", "-m", "cli", "observe",
-               "--records-dir", str(records_dir)]
-    try:
-        return subprocess.Popen(
-            command,
-            cwd=str(cwd) if cwd else None,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except OSError:
-        return None
-
-
 def _stop_observe(process: subprocess.Popen) -> dict[str, object]:
-    """给观测发 SIGINT 让它优雅收尾，等它写完 summary 再返回。"""
-    result: dict[str, object] = {"ok": True}
-    if process.poll() is None:
-        try:
-            process.terminate()
-        except OSError as error:
-            result.update({"ok": False, "error": str(error)})
+    """主动 terminate 在 Windows 可能返回非零码。主动停止之前的任何退出均异常。"""
+    code = process.poll()
+    if code is not None:
+        return {"ok": False, "exitCode": code, "message": f"observe exited before stop (exit {code})"}
     try:
-        _, stderr = process.communicate(timeout=OBSERVE_DRAIN_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        _, stderr = process.communicate()
-        result.update({"ok": False, "killed": True,
-                       "message": "observe did not drain in time"})
-    result["exitCode"] = process.returncode
-    if stderr:
-        result["stderrTail"] = stderr.strip().splitlines()[-10:]
-    return result
+        process.terminate()
+        return {"ok": True, "exitCode": process.wait(timeout=OBSERVE_DRAIN_SECONDS)}
+    except (subprocess.TimeoutExpired, OSError) as error:
+        if process.poll() is None:
+            process.kill()
+        return {"ok": False, "exitCode": process.wait(), "message": str(error)}
 
 
 def _parse_single_json(text: str) -> Mapping[str, object] | None:

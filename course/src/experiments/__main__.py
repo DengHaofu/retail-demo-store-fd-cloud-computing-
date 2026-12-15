@@ -87,6 +87,8 @@ def _run(args: argparse.Namespace) -> int:
     """按矩阵串行执行，写 manifest 与逐条结果。"""
     matrix = batch.load_matrix(Path(args.matrix))
     output = Path(args.output_dir)
+    if (output / "runs.json").exists():
+        raise batch.MatrixError(f"refusing to overwrite existing run archive: {output}")
     output.mkdir(parents=True, exist_ok=True)
     cwd = Path(args.cwd) if args.cwd else None
 
@@ -99,13 +101,17 @@ def _run(args: argparse.Namespace) -> int:
         retries=args.retries,
     )
     records = _record_manifests(matrix, results, output)
-    manifest_module.validate([item["manifest"] for item in records])
-    drift = _detect_drift(matrix, records)
-    if drift:
-        return _fail("run", "condition_drift",
-                     "deployed identity differs from declared conditions: "
-                     + "; ".join(drift), exit_code=1)
+    failed = [item for item in results if not item.get("ok")]
+    if not failed:
+        manifest_module.validate([item["manifest"] for item in records])
+        drift = _detect_drift(matrix, records)
+        if drift:
+            return _fail("run", "condition_drift",
+                         "deployed identity differs from declared conditions: "
+                         + "; ".join(drift), exit_code=1)
     for item in records:
+        if not item["ok"]:
+            continue
         attempt_dir = _selected_attempt_dir(output, item)
         if attempt_dir is None:
             continue
@@ -118,7 +124,6 @@ def _run(args: argparse.Namespace) -> int:
         manifest_module.write(item["manifest"], attempt_dir / "manifest.json")
     write_json_atomic(output / "runs.json", {"runs": records})
 
-    failed = [item["label"] for item in results if not item.get("ok")]
     payload = {
         "schemaVersion": SCHEMA_VERSION,
         "command": f"{COMMAND}.run",
@@ -128,8 +133,7 @@ def _run(args: argparse.Namespace) -> int:
         "runs": [{"label": item["label"], "ok": item.get("ok")} for item in results],
     }
     if failed:
-        payload["error"] = {"code": "run_failed",
-                            "message": f"failed runs: {', '.join(failed)}"}
+        payload["error"] = {"label": failed[0]["label"], **failed[0]["error"]}
     return _emit(payload, exit_code=0 if not failed else 1)
 
 
@@ -200,6 +204,10 @@ def _record_manifests(
     records: list[dict] = []
     for run, outcome in zip(matrix["runs"], results):
         label = str(run["label"])
+        # 失败尝试可能没有部署身份。保留原始错误和已完成步骤，不能伪造成功清单。
+        if not outcome.get("ok"):
+            records.append(dict(outcome))
+            continue
         deployed = dict(outcome.get("deployed") or {})
         capture = dict(outcome.get("capture") or {})
         attempt_dir = _selected_attempt_dir(output, outcome)

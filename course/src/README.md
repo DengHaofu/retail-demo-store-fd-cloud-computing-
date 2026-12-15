@@ -243,7 +243,8 @@ autoscaler/
 ```text
 experiments/
 ├─ __main__.py   入口：python -m experiments（run / analyze / continuity）
-├─ batch.py      矩阵、调用、重跑
+├─ batch.py      矩阵、子进程管理、重跑
+├─ observation.py 观测基线、负载与采样窗口覆盖校验
 ├─ manifest.py   实验身份与文件清单
 ├─ continuity/   扩容接流与缩容退出验证
 └─ analysis/     关联、统计、绘图（plots.py 需可选依赖 matplotlib）
@@ -251,7 +252,9 @@ experiments/
 
 - **只经命令行**：每条实验 = 一条 `python -m cli ...` 子进程；参数、退出码、证据路径都从 JSON 读，不解析日志。评测层不直连集群、不改副本，需要观测就用 `cli query` / `cli events`。
 - **一条 run 的完整流程**：`cli restore`（可选，恢复业务初态）→ `cli deploy <mode>`（读出实际部署身份）→ `cli observe` 与 `cli load run` 并行（同一 `recordsDir`）→ 收尾校验采集完整性。观测必须先于压测启动，否则压测期间没有集群侧证据；压测结束、失败或取消都要回收观测进程。
-- **采集不完整即失败**：`cli load run` 会把执行器故障记进窗口并继续，顶层 `ok` 仍可为真。因此本层独立核对 `stoppedEarly`、`windowsPlanned`/`windowsWritten` 与 `verification`，任一不满足就报 `capture_incomplete` 并保留证据，不把不完整采集当成功。观测侧同样要求：发压前必须等到第一个 `cluster` 窗口，观测提前退出则不发压；采集后核对 `cluster.jsonl` 的窗口覆盖与 `service`/`budget` 记录类别。采样完整但没有伸缩事件是正常的（负载不足以扩容），不判失败。
+- **采集不完整即失败**：`cli load run` 会把执行器故障记进窗口并继续，顶层 `ok` 仍可为真。因此本层独立核对 `stoppedEarly`、`windowsPlanned`/`windowsWritten` 与 `verification`，任一不满足就报 `capture_incomplete` 并保留证据，不把不完整采集当成功。失败组在 `runs.json` 保留尝试、错误与证据路径，跳过成功清单构造。
+- **观测生命周期**：发压前等待同一轮的两个目标服务、带 UID 的 Pod 与预算行，允许首轮因无差分而无效。压测期间持续检查观测进程，观测自行退出则终止本次压测并报错。收尾会限时等待尾窗落盘，再主动停止观测。没有伸缩事件不影响验收。
+- **时间覆盖**：按 UTC 半开区间对齐。每个有效负载窗口须与至少一轮有效采样有正时长交集，该轮须同时包含基线中的两个目标服务、带 UID 的 Pod 和预算。多窗口实验还须在发压期间至少完成一次这样的采样，避免用结束后才恢复的长窗替代全过程。允许采样起止时间错位，不要求逐秒覆盖。
 - **身份取实际值**：manifest 的 `version`/`imageDigest`/`paramsSha256`/`manifestSha256` 来自 `deploy` 的 stdout，不抄矩阵声明值；`loadParams` 取实际压测计划与采集窗口数。矩阵 `conditions` 只用于核对漂移，对不上就报 `condition_drift` 并指出组别与字段。
 - **预算只比稳定条件**：`nodeBudget` 顶层放 `nodeCount`、可分配 CPU/内存、`businessQuota`、`controlReserved`，完整快照留在 `snapshot` 里作为证据。跨组比较只比这些容量条件，`observedAt`、Pod UID 与实时用量不参与——否则同一环境的两次部署必然不匹配。
 - **重试隔离**：每次尝试用独立的 `<output>/<label>/attempt-N/`，不追加到上一次的 records；正式汇总只读选中的成功尝试。
