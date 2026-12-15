@@ -1,0 +1,19 @@
+# T04 连续性验证的生命周期配置：只作用于连续性目标服务 carts。
+#
+# 缩容时 Pod 被删除后，kube-proxy 摘除端点存在短暂不同步；若进程立即退出，
+# 已路由到该 Pod IP 的连接会在建连阶段静默挂起（executor 卡死 → 窗口无效）。
+# preStop 让进程在端点摘除传播期间保持监听、继续响应到达的连接，随后再收到
+# SIGTERM 退出。基线/修正对照见 course/docs/experiments/ 的 T04 记录。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: carts
+spec:
+  template:
+    spec:
+      containers:
+        - name: carts
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10"]
