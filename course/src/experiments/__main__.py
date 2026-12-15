@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from threading import Event
 
@@ -240,14 +240,48 @@ def _actual_load_params(run: Mapping, capture: Mapping) -> dict[str, object]:
 
 
 def _actual_budget(deployed: Mapping, conditions: Mapping) -> dict[str, object]:
-    """节点预算取部署返回值；部署未提供时退回矩阵声明值并标注来源。"""
+    """把部署返回的完整预算快照压成稳定条件 + 原始快照。
+
+    完整快照含 ``observedAt``、``categories``（Pod UID、实时用量）、
+    ``controlUsage`` 等易变字段，直接进 ``nodeBudget`` 会让 B0/B1 必然不匹配。
+    这里只把 :data:`manifest_module.BUDGET_CONDITION_KEYS` 里的稳定容量条件
+    提到顶层供跨组比较，快照本身放在 ``snapshot`` 里留作证据。
+    """
     budget = deployed.get("budget")
-    if isinstance(budget, Mapping) and budget:
-        return dict(budget)
-    declared = dict(conditions.get("nodeBudget") or {})
-    if declared:
-        declared["source"] = "matrix-declared"
-    return declared
+    if not isinstance(budget, Mapping) or not budget:
+        declared = dict(conditions.get("nodeBudget") or {})
+        if declared:
+            declared["source"] = "matrix-declared"
+        return declared
+
+    nodes = budget.get("nodeResources") or []
+    cpu = sum(_milli(node.get("allocatableCpuMilli")) for node in nodes)
+    memory = sum(_bytes(node.get("allocatableMemoryBytes")) for node in nodes)
+    stable: dict[str, object] = {
+        "nodeCount": len(nodes),
+        "allocatableCpuMilli": round(cpu, 3),
+        "allocatableMemoryBytes": int(memory),
+        "businessQuota": budget.get("businessQuota"),
+        "controlReserved": budget.get("controlReserved"),
+        "snapshot": dict(budget),
+    }
+    return stable
+
+
+def _milli(value: object) -> float:
+    """把 ``"1800.000"`` 这类 millicore 文本转成数值；无法解析时记 0。"""
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _bytes(value: object) -> float:
+    """把字节文本转成数值；无法解析时记 0。"""
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _detect_drift(

@@ -44,6 +44,20 @@ CONDITION_FIELDS: tuple[str, ...] = (
 #: 不在这里用该摘要做跨组比较。
 STRATEGY_FIELDS: tuple[str, ...] = ("mode", "paramsSha256", "manifestSha256")
 
+#: ``nodeBudget`` 里参与跨组比较的稳定条件。
+#:
+#: 完整预算快照含 ``observedAt``（采样时刻）、``categories``（Pod UID、实时
+#: 用量）、``controlUsage``（瞬时 CPU/内存）等易变字段，整份比较会让同一环境
+#: 的两次部署必然不匹配。跨组只比容量条件：节点数量与可分配量、业务配额、
+#: 控制预留；快照本身仍留在 manifest 里作为证据。
+BUDGET_CONDITION_KEYS: tuple[str, ...] = (
+    "nodeCount",
+    "allocatableCpuMilli",
+    "allocatableMemoryBytes",
+    "businessQuota",
+    "controlReserved",
+)
+
 _NON_EMPTY_TEXT: tuple[str, ...] = (
     "experimentId", "mode", "version", "imageDigest",
     "paramsSha256", "manifestSha256", "loadLocation",
@@ -100,8 +114,10 @@ def write(manifest: Mapping[str, object], path: Path) -> Path:
 def validate(manifests: Sequence[Mapping[str, object]]) -> None:
     """校验字段齐全与三组对照的条件一致性。
 
-    每组先做单份校验，再逐字段比较 :data:`CONDITION_FIELDS`；错误信息带字段
-    名与组别。只比较条件字段，不比较策略与结果。
+    每组先做单份校验，再逐字段比较 :data:`CONDITION_FIELDS`；``nodeBudget``
+    只比较 :data:`BUDGET_CONDITION_KEYS` 里的稳定容量条件，采样时刻、Pod UID
+    与实时用量不参与。错误信息带字段名与组别。只比较条件字段，不比较策略与
+    结果。
     """
     if not manifests:
         raise ManifestError("no manifest to validate")
@@ -111,12 +127,35 @@ def validate(manifests: Sequence[Mapping[str, object]]) -> None:
     base_id = baseline["experimentId"]
     for manifest in manifests[1:]:
         for field in CONDITION_FIELDS:
+            if field == "nodeBudget":
+                _compare_budget(baseline, manifest)
+                continue
             if canonical_json(manifest[field]) != canonical_json(baseline[field]):
                 raise ManifestError(
                     f"condition mismatch on {field}: "
                     f"{base_id}={canonical_json(baseline[field])} "
                     f"vs {manifest['experimentId']}={canonical_json(manifest[field])}"
                 )
+
+
+def _compare_budget(
+    baseline: Mapping[str, object],
+    other: Mapping[str, object],
+) -> None:
+    """只比较预算里的稳定容量条件；缺失的键跳过而不是当作不一致。"""
+    left = baseline["nodeBudget"]
+    right = other["nodeBudget"]
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        raise ManifestError("nodeBudget: expected a JSON object in every group")
+    for key in BUDGET_CONDITION_KEYS:
+        if key not in left or key not in right:
+            continue
+        if canonical_json(left[key]) != canonical_json(right[key]):
+            raise ManifestError(
+                f"condition mismatch on nodeBudget.{key}: "
+                f"{baseline['experimentId']}={canonical_json(left[key])} "
+                f"vs {other['experimentId']}={canonical_json(right[key])}"
+            )
 
 
 def identity(manifest: Mapping[str, object]) -> str:

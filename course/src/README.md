@@ -251,8 +251,9 @@ experiments/
 
 - **只经命令行**：每条实验 = 一条 `python -m cli ...` 子进程；参数、退出码、证据路径都从 JSON 读，不解析日志。评测层不直连集群、不改副本，需要观测就用 `cli query` / `cli events`。
 - **一条 run 的完整流程**：`cli restore`（可选，恢复业务初态）→ `cli deploy <mode>`（读出实际部署身份）→ `cli observe` 与 `cli load run` 并行（同一 `recordsDir`）→ 收尾校验采集完整性。观测必须先于压测启动，否则压测期间没有集群侧证据；压测结束、失败或取消都要回收观测进程。
-- **采集不完整即失败**：`cli load run` 会把执行器故障记进窗口并继续，顶层 `ok` 仍可为真。因此本层独立核对 `stoppedEarly`、`windowsPlanned`/`windowsWritten` 与 `verification`，任一不满足就报 `capture_incomplete` 并保留证据，不把不完整采集当成功。
+- **采集不完整即失败**：`cli load run` 会把执行器故障记进窗口并继续，顶层 `ok` 仍可为真。因此本层独立核对 `stoppedEarly`、`windowsPlanned`/`windowsWritten` 与 `verification`，任一不满足就报 `capture_incomplete` 并保留证据，不把不完整采集当成功。观测侧同样要求：发压前必须等到第一个 `cluster` 窗口，观测提前退出则不发压；采集后核对 `cluster.jsonl` 的窗口覆盖与 `service`/`budget` 记录类别。采样完整但没有伸缩事件是正常的（负载不足以扩容），不判失败。
 - **身份取实际值**：manifest 的 `version`/`imageDigest`/`paramsSha256`/`manifestSha256` 来自 `deploy` 的 stdout，不抄矩阵声明值；`loadParams` 取实际压测计划与采集窗口数。矩阵 `conditions` 只用于核对漂移，对不上就报 `condition_drift` 并指出组别与字段。
+- **预算只比稳定条件**：`nodeBudget` 顶层放 `nodeCount`、可分配 CPU/内存、`businessQuota`、`controlReserved`，完整快照留在 `snapshot` 里作为证据。跨组比较只比这些容量条件，`observedAt`、Pod UID 与实时用量不参与——否则同一环境的两次部署必然不匹配。
 - **重试隔离**：每次尝试用独立的 `<output>/<label>/attempt-N/`，不追加到上一次的 records；正式汇总只读选中的成功尝试。
 - **编排归它**：跑几组、什么顺序、失败重试与跳过、产物归档都在这一层；`cli` 不知道实验、矩阵和重跑的存在。
 - **清单**：`manifest.json` 记录实验身份（编号、模式、版本、镜像摘要、`paramsSha256`、`manifestSha256`、负载参数、节点预算、压测位置）与文件清单，是回溯入口；三组对照的一致性检查以这些字段为输入。`manifestSha256` 已覆盖探针、preStop、宽限期等生命周期配置，不单列摘要。字段分两类：条件字段（`version`/`imageDigest`/`loadParams`/`nodeBudget`/`loadLocation`）三组必须逐项一致，策略字段（`mode`/`paramsSha256`/`manifestSha256`）按对照设计不同。

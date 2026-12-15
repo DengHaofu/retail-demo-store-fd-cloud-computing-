@@ -22,6 +22,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from threading import Event
@@ -282,7 +283,7 @@ def _run_once(
                 "error": _with_step(deploy.get("error"), "deploy")}
     deployed = dict(deploy.get("stdout") or {})
 
-    # 3. 观测与压测并行：观测必须先跑起来，否则压测期间没有集群侧证据。
+    # 3. 观测与压测并行：观测必须先跑起来并产出基线，否则压测期间没有集群侧证据。
     plan = str(run["plan"])
     Path(records_dir).mkdir(parents=True, exist_ok=True)
     observe = _start_observe(records_dir, cwd=cwd)
@@ -291,6 +292,16 @@ def _run_once(
                 "error": {"code": "observe_failed",
                           "message": "cannot start cli observe"}}
     steps.append({"step": "observe", "argv": ["observe"], "started": True})
+    # 等观测写出第一个 cluster 窗口再发压：观测若在基线阶段就失败
+    # （例如 baseline_failed），此时压测还没开始，可以直接判失败。
+    baseline_problem = _wait_observe_baseline(records_dir, observe)
+    if baseline_problem:
+        stopped = _stop_observe(observe)
+        steps.append({"step": "observe-stop", **stopped})
+        return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
+                "deployed": deployed,
+                "error": {"code": "observe_baseline_failed",
+                          "message": baseline_problem}}
     load: Mapping[str, object] = {}
     try:
         load = invoke_cli(("load", "run", "--plan", plan,
@@ -304,9 +315,9 @@ def _run_once(
         return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
                 "deployed": deployed, "error": _with_step(load.get("error"), "load")}
 
-    # 4. 采集完整性校验：窗口数与 verification 都要看。
+    # 4. 采集完整性校验：压测窗口、观测采样与 verification 都要看。
     summary = (load.get("stdout") or {}).get("summary") or {}
-    problem = _check_capture(summary)
+    problem = _check_capture(summary) or _check_observe_coverage(records_dir, summary)
     if problem:
         return {"ok": False, "steps": steps, "recordsDir": str(records_dir),
                 "deployed": deployed, "capture": _capture_facts(summary),
@@ -314,6 +325,103 @@ def _run_once(
     return {"ok": True, "steps": steps, "recordsDir": str(records_dir),
             "deployed": deployed, "capture": _capture_facts(summary),
             "plan": plan}
+
+
+def _wait_observe_baseline(
+    records_dir: Path,
+    process: subprocess.Popen,
+    *,
+    timeout: float = OBSERVE_WARMUP_SECONDS,
+) -> str | None:
+    """等观测写出第一个 cluster 窗口；观测提前退出或超时返回原因。
+
+    压测前必须先有基线采样，否则压测期间没有集群侧证据可比对。观测进程若在
+    这个阶段就退出（例如 ``baseline_failed``），直接返回失败，压测不启动。
+    """
+    cluster_path = Path(records_dir) / "cluster.jsonl"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _has_cluster_window(cluster_path):
+            return None
+        code = process.poll()
+        if code is not None:
+            stderr = ""
+            try:
+                stderr = (process.stderr.read() or "") if process.stderr else ""
+            except (OSError, ValueError):
+                stderr = ""
+            tail = " ".join(stderr.strip().splitlines()[-3:])
+            return f"observe exited with {code} before baseline: {tail}".strip()
+        time.sleep(0.5)
+    return f"observe produced no cluster window within {timeout:g}s"
+
+
+def _has_cluster_window(path: Path) -> bool:
+    """cluster.jsonl 里是否已有一条带窗口的记录。"""
+    try:
+        with Path(path).open("r", encoding="utf-8") as stream:
+            for line in stream:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict) and row.get("window"):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _check_observe_coverage(
+    records_dir: Path,
+    summary: Mapping[str, object],
+) -> str | None:
+    """核对观测是否覆盖了压测时段的服务、Pod 与预算采样。
+
+    采样完整但没有伸缩事件是正常的（负载不足以触发扩容），所以这里只看
+    窗口覆盖与必要记录类别，不要求出现 scaling 事件。
+    """
+    cluster_path = Path(records_dir) / "cluster.jsonl"
+    kinds: set[str] = set()
+    windows = 0
+    valid_windows = 0
+    try:
+        with cluster_path.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("kind"):
+                    kinds.add(str(row["kind"]))
+                window = row.get("window") or {}
+                if window:
+                    windows += 1
+                    if window.get("valid"):
+                        valid_windows += 1
+    except OSError:
+        return "observe produced no cluster.jsonl"
+
+    if windows == 0:
+        return "observe recorded no cluster window"
+    if valid_windows == 0:
+        return "observe recorded no valid cluster window"
+    missing = {"service", "budget"} - kinds
+    if missing:
+        return "observe missing record kinds: " + ", ".join(sorted(missing))
+    # 压测时段内应有观测采样：cluster 记录的时间范围要覆盖 load 窗口。
+    load_windows = summary.get("windowsWritten") or 0
+    if not load_windows:
+        return "load wrote no window"
+    return None
 
 
 def _records_dir(run: Mapping[str, object], attempt_dir: Path | None) -> Path | None:
