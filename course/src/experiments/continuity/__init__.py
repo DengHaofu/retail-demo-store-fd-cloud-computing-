@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from threading import Event
 
-from lib.storage import append_jsonl, iter_jsonl
+from lib.storage import append_jsonl
 
 from experiments import batch
+from experiments.records import load_window, parse_ts, read_rows
 
 #: 触发方：独立形态由 CLI scale 产生，正式形态由控制器产生。
 TRIGGER_SCALE = "scale-observed"
@@ -110,14 +111,14 @@ def analyze(
     不补零。
     """
     root = Path(records_dir)
-    events = [row for row in iter_jsonl(root / "events.jsonl") if row.get("record") == "events"]
-    load_rows = [row for row in iter_jsonl(root / "load.jsonl") if row.get("record") == "load"]
+    events = read_rows(root, "events.jsonl", "events")
+    load_rows = read_rows(root, "load.jsonl", "load")
     if not load_rows:
         raise ValueError(f"No load records in {root}")
 
     trigger = _pick_trigger(events, service=service)
     moment = trigger_at or _trigger_moment(trigger)
-    windows = [_window(row) for row in load_rows]
+    windows = [load_window(row) for row in load_rows]
     if moment is None:
         return {
             "recordsDir": str(root),
@@ -129,8 +130,8 @@ def analyze(
             "windows": windows,
         }
 
-    before = [item for item in windows if item["end"] and _parse_ts(item["end"]) <= moment]
-    after = [item for item in windows if item["start"] and _parse_ts(item["start"]) >= moment]
+    before = [item for item in windows if item["end"] and parse_ts(item["end"]) <= moment]
+    after = [item for item in windows if item["start"] and parse_ts(item["start"]) >= moment]
     lifecycle = [
         {"ts": row.get("ts"), "reason": row.get("reason"),
          "pod": row.get("pod"), "podUid": row.get("podUid"), "service": row.get("service")}
@@ -177,31 +178,10 @@ def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:
     if not trigger:
         return None
     for key in ("at", "ts"):
-        moment = _parse_ts(trigger.get(key))
+        moment = parse_ts(trigger.get(key))
         if moment is not None:
             return moment
     return None
-
-
-def _window(row: Mapping[str, object]) -> dict[str, object]:
-    """压一条 load 记录成窗口摘要；无效窗口保留原因。"""
-    window = row.get("window") or {}
-    results = row.get("results") or {}
-    return {
-        "windowIndex": row.get("windowIndex"),
-        "phase": row.get("phase"),
-        "start": window.get("start"),
-        "end": window.get("end"),
-        "valid": bool(window.get("valid")),
-        "reason": window.get("reason"),
-        "issued": row.get("issued"),
-        "completed": row.get("completed"),
-        "success": results.get("success"),
-        "http4xx": results.get("http4xx"),
-        "http5xx": results.get("http5xx"),
-        "timeout": results.get("timeout"),
-        "connectError": results.get("connectError"),
-    }
 
 
 def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
@@ -211,8 +191,13 @@ def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
         return None
     issued = sum(int(item["issued"] or 0) for item in valid)
     completed = sum(int(item["completed"] or 0) for item in valid)
-    failures = sum(int(item["http5xx"] or 0) + int(item["timeout"] or 0)
-                   + int(item["connectError"] or 0) for item in valid)
+
+    def failed(item: Mapping[str, object]) -> int:
+        results = item.get("results") or {}
+        return sum(int(results.get(kind) or 0)
+                   for kind in ("http5xx", "timeout", "connectError"))
+
+    failures = sum(failed(item) for item in valid)
     return {
         "windows": len(valid),
         "invalidWindows": len(windows) - len(valid),
@@ -222,20 +207,6 @@ def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
         "errorRate": round(failures / issued, 6) if issued else None,
         "completionRate": round(completed / issued, 6) if issued else None,
     }
-
-
-def _parse_ts(value: object) -> datetime | None:
-    """解析 ISO 8601 时间戳；``Z`` 后缀按 UTC 处理。"""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def archive_trigger(source_evidence: Path, records_dir: Path) -> Path:

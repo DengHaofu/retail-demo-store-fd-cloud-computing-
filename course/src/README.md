@@ -29,7 +29,7 @@ course/src/
 ├─ lib/                 共用能力：kubernetes、metrics、storage、config
 ├─ cli/                 命令行入口：deploy、query、observe、load
 ├─ autoscaler/          集群内控制器：core、ports、controller、adapters、api
-└─ experiments/         批量评测：batch、manifest、continuity、analysis
+└─ experiments/         批量评测：matrix、batch、observation、manifest、archive、records、continuity、analysis
 ```
 
 ### 依赖方向
@@ -242,12 +242,15 @@ autoscaler/
 
 ```text
 experiments/
-├─ __main__.py   入口：python -m experiments（run / analyze / continuity）
-├─ batch.py      矩阵、子进程管理、重跑
+├─ __main__.py    入口：python -m experiments（run / analyze / continuity）
+├─ matrix.py      实验矩阵的结构校验与加载
+├─ batch.py       子进程调用、串行编排与重跑
 ├─ observation.py 观测基线、负载与采样窗口覆盖校验
-├─ manifest.py   实验身份与文件清单
-├─ continuity/   扩容接流与缩容退出验证
-└─ analysis/     关联、统计、绘图（plots.py 需可选依赖 matplotlib）
+├─ manifest.py    实验身份：构建、一致性校验、漂移核对
+├─ archive.py     归档目录布局与文件清单
+├─ records.py     三类记录的共享读取、UTC 时间解析与 load 窗口投影
+├─ continuity/    扩容接流与缩容退出验证
+└─ analysis/      关联、统计、绘图（plots.py 需可选依赖 matplotlib）
 ```
 
 - **只经命令行**：每条实验 = 一条 `python -m cli ...` 子进程；参数、退出码、证据路径都从 JSON 读，不解析日志。评测层不直连集群、不改副本，需要观测就用 `cli query` / `cli events`。

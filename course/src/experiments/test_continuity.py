@@ -1,0 +1,113 @@
+"""连续性归因的离线测试；不访问集群。"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from experiments import continuity
+
+
+class ContinuityAnalyzeTest(unittest.TestCase):
+    def _records(self, directory):
+        root = Path(directory)
+        load = [
+            {"record": "load", "windowIndex": 0, "phase": "baseline",
+             "window": {"start": "2026-01-01T00:00:00+00:00",
+                        "end": "2026-01-01T00:00:15+00:00", "valid": True},
+             "issued": 10, "completed": 10,
+             "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                         "timeout": 0, "connectError": 0}},
+            {"record": "load", "windowIndex": 1, "phase": "step",
+             "window": {"start": "2026-01-01T00:00:30+00:00",
+                        "end": "2026-01-01T00:00:45+00:00", "valid": True},
+             "issued": 20, "completed": 18,
+             "results": {"success": 18, "http4xx": 0, "http5xx": 1,
+                         "timeout": 1, "connectError": 0}},
+        ]
+        (root / "load.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in load) + "\n", encoding="utf-8")
+        events = [
+            {"record": "events", "category": "scaling", "ts": "2026-01-01T00:00:20+00:00",
+             "service": "carts", "from": 1, "to": 2, "trigger": "scale-observed"},
+            {"record": "events", "category": "podLifecycle", "ts": "2026-01-01T00:00:21+00:00",
+             "reason": "Created", "pod": "carts-abc", "podUid": "uid-1", "service": "carts"},
+        ]
+        (root / "events.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in events) + "\n", encoding="utf-8")
+
+    def test_windows_split_around_trigger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._records(directory)
+            result = continuity.analyze(Path(directory))
+        self.assertEqual(result["trigger"]["service"], "carts")
+        self.assertEqual(result["before"]["windows"], 1)
+        self.assertEqual(result["after"]["windows"], 1)
+        self.assertEqual(result["after"]["failures"], 2)
+        self.assertEqual(result["lifecycleCount"], 1)
+
+    def test_missing_trigger_reports_without_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._records(directory)
+            (root / "events.jsonl").unlink()
+            result = continuity.analyze(root)
+        self.assertIsNone(result["triggerAt"])
+        self.assertIsNone(result["before"])
+        self.assertIn("no trigger time", result["note"])
+
+    def test_analyze_requires_load_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                continuity.analyze(Path(directory))
+
+
+class ContinuityTriggerTest(unittest.TestCase):
+    """手动触发与观测触发时刻的取舍。"""
+
+    def test_continuity_reads_scale_at_field(self):
+        """scale 的真实触发消息用 at，不是 ts；必须能读出触发时刻。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "events.jsonl").write_text(json.dumps({
+                "record": "events", "category": "scaling", "source": "scale",
+                "at": "2026-01-01T00:00:20+00:00", "service": "carts",
+                "from": 1, "to": 2, "by": "cli scale"}) + "\n", encoding="utf-8")
+            (root / "load.jsonl").write_text(json.dumps({
+                "record": "load", "windowIndex": 0, "phase": "baseline",
+                "window": {"start": "2026-01-01T00:00:00+00:00",
+                           "end": "2026-01-01T00:00:15+00:00", "valid": True},
+                "issued": 10, "completed": 10,
+                "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                            "timeout": 0, "connectError": 0}}) + "\n",
+                encoding="utf-8")
+            result = continuity.analyze(root)
+        self.assertIsNotNone(result["triggerAt"], "scale 的 at 字段没被读到")
+        self.assertIsNotNone(result["before"])
+
+    def test_manual_trigger_preferred_over_observed(self):
+        """手动触发优先于观测到的伸缩，避免误用较晚的观测时刻。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [
+                {"record": "events", "category": "scaling", "source": "kubernetes",
+                 "ts": "2026-01-01T00:00:30+00:00", "service": "carts"},
+                {"record": "events", "category": "scaling", "source": "scale",
+                 "at": "2026-01-01T00:00:20+00:00", "service": "carts"},
+            ]
+            (root / "events.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            (root / "load.jsonl").write_text(json.dumps({
+                "record": "load", "windowIndex": 0, "phase": "baseline",
+                "window": {"start": "2026-01-01T00:00:00+00:00",
+                           "end": "2026-01-01T00:00:15+00:00", "valid": True},
+                "issued": 10, "completed": 10,
+                "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                            "timeout": 0, "connectError": 0}}) + "\n",
+                encoding="utf-8")
+            result = continuity.analyze(root, service="carts")
+        self.assertEqual(result["trigger"]["source"], "scale")
+        self.assertTrue(result["triggerAt"].startswith("2026-01-01T00:00:20"))
+
+
+if __name__ == '__main__':
+    unittest.main()

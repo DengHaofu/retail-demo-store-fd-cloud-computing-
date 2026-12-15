@@ -7,6 +7,8 @@ from pathlib import Path
 
 from lib.storage import iter_jsonl
 
+from experiments.records import parse_ts
+
 
 @dataclass
 class Sample:
@@ -38,9 +40,8 @@ def interval(row: dict) -> tuple[datetime, datetime]:
     window = row.get("window")
     if not isinstance(window, dict):
         raise ValueError("missing window")
-    start, end = (datetime.fromisoformat(str(window.get(key)).replace("Z", "+00:00"))
-                  for key in ("start", "end"))
-    if not start.tzinfo or not end.tzinfo or start >= end:
+    start, end = parse_ts(window.get("start")), parse_ts(window.get("end"))
+    if start is None or end is None or start >= end:
         raise ValueError(f"invalid UTC interval: {window}")
     return start, end
 
