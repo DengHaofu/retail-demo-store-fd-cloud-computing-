@@ -1,0 +1,164 @@
+{
+  "title": "T04 单服务连续性验证：carts C1 扩容接流 / C2 缩容退出（独立形态）",
+  "dateUTC": "2026-12-15",
+  "targetService": "carts",
+  "mode": "fixed",
+  "control": "cli scale（fixed 模式、无 HPA、无控制器）",
+  "plan": "cli/commands/load/plans/smoke.json",
+  "replicas": {
+    "base": 1,
+    "up": 2
+  },
+  "timing": {
+    "upAtSecondsAfterLoadStart": 35.0,
+    "downAtSecondsAfterLoadStart": 75.0
+  },
+  "environment": "kind 三节点（1 控制平面 + 2 工作节点，v1.36.4），Docker Desktop containerd 存储，商城 fixed 模式",
+  "variants": {
+    "baseline": {
+      "lifecycle": "carts 无 preStop（基线）",
+      "manifestSha256": "89e07b09a4b2d51f8ddab1a26cd8122456fd1e8e5af21031c984dc6422c125cd",
+      "runs": [
+        {
+          "experimentId": "T04-BASE",
+          "records": "course/.evidence/experiments/T04-BASE/records/",
+          "loadStartedAt": "2026-12-15T09:59:36.540291+00:00",
+          "c1TriggerAt": "2026-12-15T10:00:15.219208+00:00",
+          "c2TriggerAt": "2026-12-15T10:00:55.285431+00:00",
+          "c1": {
+            "from": 1,
+            "to": 2,
+            "ready": 2,
+            "pods": [
+              "7fa3328e-219b-44d3-be8d-124d92027891",
+              "8eb47e12-955b-491c-b185-3b0af2bc0dfe"
+            ]
+          },
+          "c2": {
+            "from": 2,
+            "to": 1,
+            "ready": 1,
+            "pods": [
+              "8eb47e12-955b-491c-b185-3b0af2bc0dfe"
+            ]
+          },
+          "loadWindows": {
+            "planned": 8,
+            "written": 8,
+            "valid": 7,
+            "consistent": false
+          },
+          "loadProblems": [
+            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig D:\\gits\\retail-demo-store\\course\\.local\\kind-cluster\\private\\kubeconfig --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
+          ],
+          "loadTotals": {
+            "success": 130,
+            "http4xx": 0,
+            "http5xx": 0,
+            "timeout": 0,
+            "connectError": 0,
+            "issued": 130,
+            "completed": 130,
+            "unissued": 0,
+            "ordersCreated": 13
+          }
+        },
+        {
+          "experimentId": "T04-BASE2",
+          "records": "course/.evidence/experiments/T04-BASE2/records/",
+          "loadStartedAt": "2026-12-15T10:05:30.424203+00:00",
+          "c1TriggerAt": "2026-12-15T10:06:09.170356+00:00",
+          "c2TriggerAt": "2026-12-15T10:06:49.171083+00:00",
+          "c1": {
+            "from": 1,
+            "to": 2,
+            "ready": 2,
+            "pods": [
+              "ccc6f14f-0dd4-47d9-9866-5d2211712fb0",
+              "8eb47e12-955b-491c-b185-3b0af2bc0dfe"
+            ]
+          },
+          "c2": {
+            "from": 2,
+            "to": 1,
+            "ready": 1,
+            "pods": [
+              "8eb47e12-955b-491c-b185-3b0af2bc0dfe"
+            ]
+          },
+          "loadWindows": {
+            "planned": 8,
+            "written": 8,
+            "valid": 7,
+            "consistent": false
+          },
+          "loadProblems": [
+            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig D:\\gits\\retail-demo-store\\course\\.local\\kind-cluster\\private\\kubeconfig --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
+          ],
+          "loadTotals": {
+            "success": 130,
+            "http4xx": 0,
+            "http5xx": 0,
+            "timeout": 0,
+            "connectError": 0,
+            "issued": 130,
+            "completed": 130,
+            "unissued": 0,
+            "ordersCreated": 11
+          }
+        }
+      ],
+      "finding": "两次运行均在 C2 缩容所覆盖的负载窗口（w5，ramp）出现 executor 挂起：kubectl exec 70s 超时，窗口标 valid=false（基线 8 窗口中 7 有效）；C2 交接窗口没有有效负载计数。C1 扩容窗口正常。"
+    },
+    "fixed": {
+      "lifecycle": "carts 增加 preStop：sh -c \"sleep 10\"（course/deploy/retail/overlays/local/lifecycle.yaml）",
+      "manifestSha256": "1daf9e2254573230dd63095a91d792e859d29b6817bcdeda6892e0c5104a6d50",
+      "runs": [
+        {
+          "experimentId": "T04-FIX",
+          "records": "course/.evidence/experiments/T04-FIX/records/",
+          "loadStartedAt": "2026-12-15T10:13:30.773519+00:00",
+          "c1TriggerAt": "2026-12-15T10:14:09.398603+00:00",
+          "c2TriggerAt": "2026-12-15T10:14:49.471420+00:00",
+          "c1": {
+            "from": 1,
+            "to": 2,
+            "ready": 2,
+            "pods": [
+              "c367bd6e-000a-4f90-b377-b3cf99938a5d",
+              "0004a5f9-5efa-474b-a1f5-828b37e339fd"
+            ]
+          },
+          "c2": {
+            "from": 2,
+            "to": 1,
+            "ready": 1,
+            "pods": [
+              "0004a5f9-5efa-474b-a1f5-828b37e339fd"
+            ]
+          },
+          "loadWindows": {
+            "planned": 8,
+            "written": 8,
+            "valid": 8,
+            "consistent": true
+          },
+          "loadProblems": [],
+          "loadTotals": {
+            "success": 182,
+            "http4xx": 0,
+            "http5xx": 0,
+            "timeout": 0,
+            "connectError": 0,
+            "issued": 182,
+            "completed": 182,
+            "unissued": 0,
+            "ordersCreated": 20
+          }
+        }
+      ],
+      "finding": "8/8 负载窗口有效；C1/C2 窗口均 0 错误/超时；C2 缩容窗口（w5）52/52 成功；缩容 pod 在 Killing 后约 24.4s 完成退出（观测采样口径），期间负载无失败。"
+    }
+  },
+  "verdict": "基线存在可复现的缩容交接问题（executor 连接挂起 → C2 窗口无效）；增加只作用于目标服务的 preStop 后同条件复测通过。"
+}
