@@ -109,5 +109,67 @@ class ContinuityTriggerTest(unittest.TestCase):
         self.assertTrue(result["triggerAt"].startswith("2026-01-01T00:00:20"))
 
 
+class ContinuityServiceScopeTest(unittest.TestCase):
+    """P1-5：指定 service 时不得跨服务误归因。"""
+
+    def _write(self, root, events):
+        (root / "events.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in events) + "\n", encoding="utf-8")
+        (root / "load.jsonl").write_text(json.dumps({
+            "record": "load", "windowIndex": 0, "phase": "baseline",
+            "window": {"start": "2026-01-01T00:00:00+00:00",
+                       "end": "2026-01-01T00:00:15+00:00", "valid": True},
+            "issued": 10, "completed": 10,
+            "results": {"success": 10, "http4xx": 0, "http5xx": 0,
+                        "timeout": 0, "connectError": 0}}) + "\n",
+            encoding="utf-8")
+
+    def test_other_service_trigger_is_not_attributed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(root, [
+                {"record": "events", "category": "scaling", "source": "scale",
+                 "at": "2026-01-01T00:00:20+00:00", "service": "catalog",
+                 "from": 1, "to": 2},
+            ])
+            result = continuity.analyze(root, service="carts")
+        self.assertIsNone(result["trigger"])
+        self.assertIsNone(result["triggerAt"])
+        self.assertIsNone(result["before"])
+        self.assertIsNone(result["after"])
+
+    def test_manual_trigger_of_service_wins_and_lifecycle_scoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(root, [
+                {"record": "events", "category": "scaling", "source": "kubernetes",
+                 "ts": "2026-01-01T00:00:30+00:00", "service": "carts"},
+                {"record": "events", "category": "scaling", "source": "scale",
+                 "at": "2026-01-01T00:00:20+00:00", "service": "carts"},
+                {"record": "events", "category": "podLifecycle",
+                 "ts": "2026-01-01T00:00:21+00:00", "reason": "Created",
+                 "pod": "carts-abc", "podUid": "uid-c1", "service": "carts"},
+                {"record": "events", "category": "podLifecycle",
+                 "ts": "2026-01-01T00:00:19+00:00", "reason": "Created",
+                 "pod": "catalog-abc", "podUid": "uid-ca", "service": "catalog"},
+            ])
+            result = continuity.analyze(root, service="carts")
+        self.assertEqual(result["trigger"]["source"], "scale")
+        self.assertTrue(result["triggerAt"].startswith("2026-01-01T00:00:20"))
+        self.assertEqual(result["lifecycleCount"], 1)
+        self.assertEqual(result["lifecycle"][0]["podUid"], "uid-c1")
+
+    def test_observed_trigger_fallback_when_no_manual(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(root, [
+                {"record": "events", "category": "scaling", "source": "kubernetes",
+                 "ts": "2026-01-01T00:00:30+00:00", "service": "carts"},
+            ])
+            result = continuity.analyze(root, service="carts")
+        self.assertIsNotNone(result["triggerAt"])
+        self.assertTrue(result["triggerAt"].startswith("2026-01-01T00:00:30"))
+
+
 if __name__ == '__main__':
     unittest.main()

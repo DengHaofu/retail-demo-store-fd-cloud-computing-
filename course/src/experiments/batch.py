@@ -288,7 +288,7 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
             return {**result, "ok": False, "error": {"code": "capture_incomplete",
                                                      "message": str(error)}}
         finally:
-            stopped = _stop_observe(observer)
+            stopped = stop_observe(observer)
             diagnostics.seek(0)
             stopped["stderrTail"] = diagnostics.read().decode("utf-8", "replace").splitlines()[-10:]
             steps.append({"step": "observe-stop", **stopped})
@@ -400,8 +400,8 @@ def _check_capture(summary: Mapping[str, object]) -> str | None:
     return None
 
 
-def _stop_observe(process: subprocess.Popen) -> dict[str, object]:
-    """主动 terminate 在 Windows 可能返回非零码。主动停止之前的任何退出均异常。"""
+def stop_observe(process: subprocess.Popen) -> dict[str, object]:
+    """主动停止观测进程并回收；主动停止前的任何退出均视为异常。"""
     code = process.poll()
     if code is not None:
         return {"ok": False, "exitCode": code, "message": f"observe exited before stop (exit {code})"}

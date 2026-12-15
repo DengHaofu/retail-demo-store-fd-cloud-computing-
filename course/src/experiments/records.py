@@ -37,7 +37,11 @@ def read_rows(records_dir: Path, filename: str, record: str) -> list[dict[str, o
 
 
 def load_window(row: Mapping[str, object]) -> dict[str, object]:
-    """把一条 load 记录压成窗口摘要；无效窗口保留原因，不补零。"""
+    """把一条 load 记录压成窗口摘要；无效窗口保留原因，不补零。
+
+    保留 ``latencyMs``（关键操作 P50/P95/P99）与 ``fromRps``/``toRps``，
+    供 T04 连续性记录读取 P95 与负载档位；分析层不重算分位。
+    """
     window = row.get("window") or {}
     results = row.get("results") or {}
     return {
@@ -49,9 +53,12 @@ def load_window(row: Mapping[str, object]) -> dict[str, object]:
         "valid": bool(window.get("valid")),
         "reason": window.get("reason"),
         "targetArrivals": row.get("targetArrivals"),
+        "fromRps": row.get("fromRps"),
+        "toRps": row.get("toRps"),
         "issued": row.get("issued"),
         "completed": row.get("completed"),
         "unissued": row.get("unissued"),
         "ordersCreated": row.get("ordersCreated"),
         "results": {kind: results.get(kind) for kind in RESULT_KINDS},
+        "latencyMs": row.get("latencyMs"),
     }

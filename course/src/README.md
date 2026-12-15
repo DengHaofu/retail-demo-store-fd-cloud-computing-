@@ -242,7 +242,7 @@ autoscaler/
 
 ```text
 experiments/
-├─ __main__.py    入口：python -m experiments（run / analyze / continuity）
+├─ __main__.py    入口：python -m experiments（run / analyze / continuity / continuity-scenario / continuity-analyze）
 ├─ matrix.py      实验矩阵的结构校验与加载
 ├─ batch.py       子进程调用、串行编排与重跑
 ├─ observation.py 观测基线、负载与采样窗口覆盖校验
@@ -263,7 +263,8 @@ experiments/
 - **重试隔离**：每次尝试用独立的 `<output>/<label>/attempt-N/`，不追加到上一次的 records；正式汇总只读选中的成功尝试。
 - **编排归它**：跑几组、什么顺序、失败重试与跳过、产物归档都在这一层；`cli` 不知道实验、矩阵和重跑的存在。
 - **清单**：`manifest.json` 记录实验身份（编号、模式、版本、镜像摘要、`paramsSha256`、`manifestSha256`、负载参数、节点预算、压测位置）与文件清单，是回溯入口；三组对照的一致性检查以这些字段为输入。`manifestSha256` 已覆盖探针、preStop、宽限期等生命周期配置，不单列摘要。字段分两类：条件字段（`version`/`imageDigest`/`loadParams`/`nodeBudget`/`loadLocation`）三组必须逐项一致，策略字段（`mode`/`paramsSha256`/`manifestSha256`）按对照设计不同。
-- **分析与连续性**：`continuity/` 做扩容接流与缩容退出验证，有两种形态——独立触发（fixed 模式下经 `cli scale` 制造一次副本增减，`observe` 记录事件）和并入自研控制器正式运行（只观察，触发来自控制器）。不做逐请求分析，只按窗口与触发时刻归因。
+- **分析与连续性**：`continuity/` 做扩容接流与缩容退出验证，有两种形态——独立触发（fixed 模式下经 `cli scale` 制造一次副本增减，`observe` 记录事件）和并入自研控制器正式运行（只观察，触发来自控制器）。不做逐请求分析，只按窗口与触发时刻归因。指定 `service` 时只归因该服务的触发与生命周期事件；该服务没有触发记录时返回未归因，不回退到其他服务。
+- **T04 独立形态 C1/C2 场景**：`continuity-scenario`（`continuity/scenario.py`）先核对 fixed、无控制器与固定起始副本，启动 `cli observe` 并等基线，再启动 `cli load run` 持续负载；按发压后的固定时刻依次经 `cli scale` 触发 C1 扩容接流与 C2 缩容退出，两次触发消息原样并入 `events.jsonl`。`continuity-analyze` 按触发时刻归因并写出 `continuity.json`。场景不改副本实现、不直连集群。
 - **图表是可选依赖**：`analysis.summarize` 默认导出 `summary.json` 与 CSV；PNG 需要 matplotlib，缺失时自动跳过（`analyze` 结果里 `figuresSkipped=true`），基础运行仍只用标准库。`--no-plots` 可显式关闭绘图。
 - **归档**：正式归档的 `meta.md`、结果与图放 `course/docs/experiments/<id>/`，原始数据不入库。
 
@@ -325,7 +326,7 @@ experiments/
 | `cli/commands/observe` | 已实现 | 前台采样写 cluster/events 记录，收尾导出 summary.json |
 | `cli/commands/load` | 已实现 | 计划驱动的分阶段负载（集群内 Node 执行器），写 load.jsonl 与 load-summary.json |
 | `autoscaler` | 骨架 | 包已按集群内形态建立；决策、循环、适配器、`/status` 待实现 |
-| `experiments` | 已实现 | `run` / `analyze` / `continuity` 可用；`run` 按矩阵串行调 CLI 并写 manifest，`analyze` 导出 summary、CSV 与 PNG（PNG 需可选依赖 matplotlib，缺失时自动只出 CSV） |
+| `experiments` | 已实现 | `run` / `analyze` / `continuity` / `continuity-scenario` / `continuity-analyze` 可用；`run` 按矩阵串行调 CLI 并写 manifest，`analyze` 导出 summary、CSV 与 PNG（PNG 需可选依赖 matplotlib，缺失时自动只出 CSV），`continuity-scenario` 执行 T04 独立形态 C1/C2 场景 |
 
 ### B. 起步命令
 
@@ -351,6 +352,8 @@ python -B -m experiments run --matrix plans/modes.json --output-dir ../.evidence
 python -B -m experiments analyze --records-dir ../.evidence/experiments/E01/records --output-dir ../.evidence/experiments/E01/analysis
 python -B -m experiments analyze --records-dir <目录> --output-dir <目录> --no-plots
 python -B -m experiments continuity --experiment-id E01 --service carts --replicas 2 --records-dir ../.evidence/experiments/E01/records
+python -B -m experiments continuity-scenario --experiment-id T04 --service carts --plan cli/commands/load/plans/smoke.json --records-dir ../.evidence/experiments/T04/records --base-replicas 1 --up-replicas 2 --up-at 35 --down-at 75
+python -B -m experiments continuity-analyze --records-dir ../.evidence/experiments/T04/records --service carts --output-dir ../.evidence/experiments/T04/analysis
 ```
 
 离线测试（在 `course/src` 下运行，发现与放置规则见硬约束 8）：

@@ -137,6 +137,7 @@ def analyze(
          "pod": row.get("pod"), "podUid": row.get("podUid"), "service": row.get("service")}
         for row in events
         if row.get("category") == "podLifecycle"
+        and (service is None or row.get("service") == service)
     ]
     return {
         "recordsDir": str(root),
@@ -160,17 +161,18 @@ def _pick_trigger(
 
     优先手动触发（``source=scale``，字段是 ``at``）：它是真正的操作时刻；
     没有手动触发时退回观测到的伸缩记录（字段是 ``ts``）。指定 ``service``
-    时只在该服务的记录里挑，避免误用另一个服务的触发。
+    时只在该服务的记录里挑；该服务没有任何触发记录时返回 ``None``（未归因），
+    不回退到其他服务的触发，避免跨服务误归因。
     """
     candidates = [row for row in events if row.get("category") == "scaling"]
     if service:
-        scoped = [row for row in candidates if row.get("service") == service]
-        if scoped:
-            candidates = scoped
+        candidates = [row for row in candidates if row.get("service") == service]
+    if not candidates:
+        return None
     manual = [row for row in candidates if row.get("source") == "scale"]
     if manual:
         return manual[0]
-    return candidates[0] if candidates else None
+    return candidates[0]
 
 
 def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:

@@ -8,6 +8,8 @@
 - ``run``：按矩阵串行执行实验，写 ``manifest.json`` 并归档结果
 - ``analyze``：读一组 records，产出 summary 与最终图
 - ``continuity``：fixed 模式下独立触发一次副本增减并归档触发消息
+- ``continuity-scenario``：T04 独立形态 C1/C2 场景（持续负载 + scale 触发）
+- ``continuity-analyze``：按触发时刻归因并写出连续性分析 JSON
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from lib.storage import write_json_atomic
 
 from experiments import analysis, archive, batch, continuity, manifest as manifest_module
 from experiments import matrix as matrix_module
+from experiments.continuity import scenario as continuity_scenario
 
 SCHEMA_VERSION = 1
 COMMAND = "experiments"
@@ -61,6 +64,34 @@ def build_parser() -> argparse.ArgumentParser:
     cont_parser.add_argument("--records-dir", required=True, metavar="目录",
                              help="触发消息并入该目录的 events.jsonl")
     cont_parser.add_argument("--cwd", default=None, metavar="目录")
+
+    sc_parser = subparsers.add_parser(
+        "continuity-scenario",
+        help="T04 独立形态 C1/C2 场景：持续负载 + 先扩后缩的 scale 触发",
+    )
+    sc_parser.add_argument("--experiment-id", required=True, metavar="编号")
+    sc_parser.add_argument("--service", required=True, metavar="服务名")
+    sc_parser.add_argument("--plan", required=True, metavar="路径",
+                           help="负载计划 JSON（例如 cli/commands/load/plans/smoke.json）")
+    sc_parser.add_argument("--records-dir", required=True, metavar="目录")
+    sc_parser.add_argument("--base-replicas", type=int, default=1, metavar="数",
+                           help="固定起始副本，缺省 1")
+    sc_parser.add_argument("--up-replicas", type=int, default=2, metavar="数",
+                           help="C1 扩容目标副本，缺省 2")
+    sc_parser.add_argument("--up-at", type=float, default=35.0, metavar="秒",
+                           help="发压后多少秒触发 C1 扩容，缺省 35")
+    sc_parser.add_argument("--down-at", type=float, default=75.0, metavar="秒",
+                           help="发压后多少秒触发 C2 缩容，缺省 75")
+    sc_parser.add_argument("--timeout", type=float, default=900.0, metavar="秒")
+    sc_parser.add_argument("--cwd", default=None, metavar="目录")
+
+    ca_parser = subparsers.add_parser(
+        "continuity-analyze", help="按触发时刻归因连续性并写出 JSON")
+    ca_parser.add_argument("--records-dir", required=True, metavar="目录")
+    ca_parser.add_argument("--service", default=None, metavar="服务名",
+                           help="只归因该服务；缺省取记录中的触发服务")
+    ca_parser.add_argument("--output-dir", required=True, metavar="目录",
+                           help="写出 continuity.json 的目录")
     return parser
 
 
@@ -75,9 +106,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _analyze(args)
         if args.command == "continuity":
             return _continuity(args)
+        if args.command == "continuity-scenario":
+            return _continuity_scenario(args)
+        if args.command == "continuity-analyze":
+            return _continuity_analyze(args)
     except (matrix_module.MatrixError, manifest_module.ManifestError,
-            continuity.ContinuityError, ValueError) as error:
+            ValueError) as error:
         return _fail(args.command, "usage", str(error), exit_code=2)
+    except continuity.ContinuityError as error:
+        return _fail(args.command, "runtime", str(error), exit_code=1)
     except KeyboardInterrupt:
         return _fail(args.command, "interrupted", "interrupted by user", exit_code=1)
     parser.error(f"unknown command: {args.command}")
@@ -177,6 +214,52 @@ def _continuity(args: argparse.Namespace) -> int:
         "command": f"{COMMAND}.continuity",
         "ok": True,
         **result,
+    })
+
+
+def _continuity_scenario(args: argparse.Namespace) -> int:
+    """T04 独立形态 C1/C2 场景：持续负载 + 先扩后缩的 scale 触发。"""
+    result = continuity_scenario.run_scenario(
+        experiment_id=args.experiment_id,
+        service=args.service,
+        base_replicas=args.base_replicas,
+        up_replicas=args.up_replicas,
+        plan=args.plan,
+        records_dir=Path(args.records_dir),
+        up_at=args.up_at,
+        down_at=args.down_at,
+        cwd=Path(args.cwd) if args.cwd else None,
+        timeout=args.timeout,
+        stop_event=Event(),
+    )
+    return _emit({
+        "schemaVersion": SCHEMA_VERSION,
+        "command": f"{COMMAND}.continuity-scenario",
+        "ok": True,
+        **result,
+    })
+
+
+def _continuity_analyze(args: argparse.Namespace) -> int:
+    """按触发时刻归因连续性，写出 continuity.json。"""
+    records_dir = Path(args.records_dir)
+    result = continuity.analyze(records_dir, service=args.service)
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    path = write_json_atomic(output / "continuity.json", dict(result))
+    return _emit({
+        "schemaVersion": SCHEMA_VERSION,
+        "command": f"{COMMAND}.continuity-analyze",
+        "ok": True,
+        "recordsDir": str(records_dir),
+        "output": str(path),
+        "service": args.service,
+        "trigger": result.get("trigger"),
+        "triggerAt": result.get("triggerAt"),
+        "before": result.get("before"),
+        "after": result.get("after"),
+        "lifecycleCount": result.get("lifecycleCount"),
+        "windows": len(result.get("windows") or []),
     })
 
 
