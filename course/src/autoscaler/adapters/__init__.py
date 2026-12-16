@@ -8,6 +8,7 @@ fetched over plain HTTP by pod IP via `lib.metrics.query` (works in-cluster).
 """
 from __future__ import annotations
 
+import functools
 import json
 import sys
 import threading
@@ -33,9 +34,10 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _default_request() -> ApiRequest:
+def _default_request(timeout_seconds: float) -> ApiRequest:
+    """ServiceAccount transport with the configured per-request timeout bound in."""
     from lib.kubernetes import incluster  # imported lazily: only needed in the cluster
-    return incluster.request
+    return functools.partial(incluster.request, timeout=timeout_seconds)
 
 
 # --------------------------------------------------------------------------- pod helpers
@@ -365,8 +367,12 @@ class StdoutRecorder:
 # --------------------------------------------------------------------------- builders
 
 
+def _timeout(config: Mapping[str, object]) -> float:
+    return float(config.get("requestTimeoutSeconds", 5))  # type: ignore[arg-type]
+
+
 def _view(config: Mapping[str, object], request: ApiRequest | None) -> KubeView:
-    return KubeView(request or _default_request(), str(config["namespace"]))
+    return KubeView(request or _default_request(_timeout(config)), str(config["namespace"]))
 
 
 def _services(config: Mapping[str, object]) -> list[str]:
@@ -376,7 +382,7 @@ def _services(config: Mapping[str, object]) -> list[str]:
 def build_metrics_reader(config: Mapping[str, object], request: ApiRequest | None = None,
                          fetch: Fetch | None = None) -> MetricsReader:
     return ClusterMetricsReader(_view(config, request), port=int(config.get("metricsPort", 8080)),  # type: ignore[arg-type]
-                                timeout_seconds=float(config.get("requestTimeoutSeconds", 5)),  # type: ignore[arg-type]
+                                timeout_seconds=_timeout(config),
                                 fetch=fetch)
 
 
