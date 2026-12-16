@@ -4,7 +4,8 @@
 
 ## 起点与边界
 
-- 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎运行中、`python -B -m cli status` 能读到已保留的三节点 kind 集群；`kubectl` 与 Kustomize 可用。
+- 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎已启用 containerd 镜像存储、`python -B -m cli status` 能读到已保留的三节点 kind 集群，`kubectl` 与 Kustomize 可用。
+- `deploy`、`status --check`、`scale` 和 `restore` 在获取操作锁前检查宿主镜像存储。检查失败时可用普通 `status` 排查或用 `stop` 停止商城。存储切换注意事项见 [kind-cluster 前置条件](../../skills/kind-cluster/SKILL.md#前置条件)。
 - 集群本身的创建、预算校正与清理不在本目录，沿 [kind-cluster skill](../../skills/kind-cluster/SKILL.md) 执行。
 - **Docker Desktop 重启后先重校预算**：虚拟机 Capacity 可能变化，旧 `systemReserved` 会让 Allocatable 漂移；运行 `kind_cluster.py correct`，不要重建集群，也不要放宽平台校验。
 - 本目录只维护商城对象：官方清单、上游锁、Kustomize 覆盖与镜像锁；部署总入口是 [`../index.json`](../index.json)，分层原则见 [`../README.md`](../README.md)。实验台组件与参数在 [`../lab/`](../lab/README.md)，三种模式的策略在 `../control/`；集群规格与 kind/Kubernetes 版本由 `cluster.json` 唯一登记。
@@ -23,16 +24,20 @@
 | `overlays/local/app-config.yaml` | 应用配置：Catalog 内存、Orders 内存消息、Carts 建表开关、UI Service |
 | `overlays/local/backends.yaml` | DynamoDB Local、Redis、PostgreSQL 的副本策略、资源与 PVC 挂载 |
 | `overlays/local/remove-unused.yaml` | 删除 MySQL、RabbitMQ 相关对象 |
-| `images.lock.json` | 拉取结果：digest、image ID、导入 kind 的本地引用（生成物） |
+| `images.lock.json` | 按容器名排序的源引用、仓库摘要、本地标签和单平台配置摘要（生成物） |
 | [`../index.json`](../index.json) | 指针：集群、base、覆盖、上游锁、镜像锁、实验台、模式 |
 
 节点资源和 kind 版本沿用集群配置。候选伸缩服务需 S0 确认，尚未冻结。2026-12-04 用户已确认进入商城部署阶段，并明确允许：DaoCloud 拒绝 Catalog 后，本次可从官方仓库拉取业务镜像、DynamoDB Local、源码构建基础镜像与依赖；Redis/PostgreSQL 优先 DaoCloud。该授权不改变集群镜像与 kind 下载约定。脚本只访问渲染清单中的镜像源，临时失败仅重试同一源，不自动回退。
 
 `resources.yaml` 与 `lifecycle.yaml` 是预留调参槽位：业务资源规格和探针/preStop/宽限期需要改时再创建并加入 `kustomization.yaml` 的 `patches`；不提交空 patch 文件。
 
-部署镜像与 Metrics Server 通过共用单平台归档入口导入 kind；Docker API/CLI 前提和存储切换排错沿上面的 kind-cluster skill 查询。每次镜像准备记录 `image-transport*.json`；命令日志保留拉取失败与超时部分输出。既有镜像仅在所有目标工作节点标签和锁定 image ID 均匹配时跳过导入。
+商城与 Metrics Server 通过同一单平台归档入口导入 kind。每次镜像准备记录 `image-transport*.json`。命令日志保留拉取失败与超时部分输出。
 
-商城镜像内容以 `images.lock.json` 的 `pullRef`（仓库名加摘要）锁定：已有锁时必须在 Docker `RepoDigests` 中精确匹配该引用，并保留原摘要，不取同仓库的另一个摘要替换。`imageId` 记录本次宿主 Docker 返回的 ID，用于本地标签与节点缓存判断，不作为跨存储驱动的内容校验依据；经典存储与 containerd 存储可能返回不同类型的 ID。节点 ID 不匹配时保守地重新导入单平台归档。
+商城镜像的 `pullRef` 和 Metrics Server 的 `metrics.json.image` 都须在 Docker `RepoDigests` 中精确匹配完整仓库名与摘要。`localRef` 由该摘要派生。Metrics Server 部署清单直接使用导入控制平面的标签。
+
+商城的 `sourceRef` 须与 Kustomize 渲染结果完全一致。变更源仓库、标签或指定摘要时，先在独立检出中移除待更新的锁条目，再运行 `deploy fixed` 重新生成，审查差异后与源清单一起提交。请保留其他条目，避免重新解析无关的可变标签。
+
+`configDigest` 取自 Docker 导出的 linux/amd64 镜像配置。两个 worker 的 CRI 标签和配置摘要都匹配时才跳过商城导入。导入后再次核验，部署验收还核对工作负载模板、Pod 标签和运行中的镜像 ID。缺少配置摘要的旧锁会在首次成功导入后升级。Git 按 LF 检出两个受 SHA256 保护的上游清单及镜像锁，请勿通过忽略换行差异绕过校验。
 
 ## 环境清单
 
@@ -71,7 +76,7 @@ python -B -m cli scale --service carts --replicas 1
 # 切换控制方
 python -B -m cli deploy hpa
 python -B -m cli deploy fixed
-python -B -m cli deploy autoscaler   # T03 未交付时必须在停旧控制方之前失败
+python -B -m cli deploy autoscaler   # 需同时检出 T03 控制器实现
 
 # 停止与恢复
 python -B -m cli stop
@@ -147,11 +152,17 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 ## B2 交接契约
 
-平台部署受限的 ServiceAccount/RBAC：读取节点、Pod 和资源指标；仅允许修改两个目标 Deployment 的 scale。T03 交付单进程、单副本、Recreate 的真实控制器镜像和部署描述，由 [实验台参数](../lab/control-plane.json) 的 `controller` 接入；入口仍为公开的 `autoscaler.main start --config ...`。控制器以集群内运行为默认：ServiceAccount 访问 API、配置经 ConfigMap 挂载、暴露 `/healthz`、`/readyz`、`/status`、`/metrics`，收到 `SIGTERM` 先停决策再退出。
+平台部署受限的 ServiceAccount/RBAC：读取节点、Pod 和资源指标；仅允许修改两个目标 Deployment 的 scale。A 维护镜像构建和单副本 Recreate 部署模板，C 交付控制器源码与策略，由 [实验台参数](../lab/control-plane.json) 的 `controller` 接入；入口仍为公开的 `autoscaler.main start --config ...`。控制器以集群内运行为默认：ServiceAccount 访问 API、配置经 ConfigMap 挂载、暴露 `/healthz`、`/readyz`、`/status`、`/metrics`，收到 `SIGTERM` 先停决策再退出。
 
 `cli deploy autoscaler` 在停止旧控制方之前执行 B2 预检：清单身份、单副本 Recreate、单进程容器、SA、公开入口、版本化镜像、与占位相同的 requests、内存 limit、SIGTERM 契约、镜像 ID 与工作节点存在性、服务端 dry-run。任一不满足即失败并保留当前模式。控制器必须确认 `SIGTERM-quiesce-before-exit`；平台停止时等待真实 Pod 退出，不能以期望副本为零代替停止确认。
 
-默认 `controller=null`（[实验台参数](../lab/control-plane.json)），此时切换 B2 会在停止原控制方之前失败，保留当前 fixed/hpa。真实 B2 控制器和联调仍由 T03 提供；离线契约测试、RBAC 或占位组件均不计作真实 B2 运行通过。
+在包含 T03 实现的检出中，从 `course/src` 运行 `python -B -m cli deploy autoscaler`。首次构建需要可用的 Docker BuildKit 和锁定的 Python 3.12 slim 基础镜像。CLI 用源码、Dockerfile 和镜像锁的摘要标记 linux/amd64 镜像，核对两个 worker 的配置摘要，按需导入。fixed 和 hpa 可独立部署。只有骨架时无法通过镜像内的配置解析预检。
+
+策略只编辑 [params.json](../control/autoscaler/params.json)。保留标有 PROVISIONAL 的开发值直至 S0。CLI 从商城清单派生业务命名空间，去掉占位参数并生成只读挂载的 `/etc/autoscaler/config.json`。商城 `version`、`digest` 跨组可比。B2 的 `paramsSha256` 覆盖完整策略，`manifestSha256` 还覆盖 ConfigMap 与控制器 Deployment。`controllerImageDigest` 对应镜像配置，`controllerConfigSha256` 是实际 UTF-8 配置字节摘要，启动时与 `/status` 核对。
+
+相同身份重复部署保留 Pod。自动控制方可能在首轮直接扩容。CLI 在 `cluster.json` 的 `timeouts.readySeconds` 内重新核对实际与就绪副本，等待扩缩容完成。镜像、控制权或副本边界异常会直接报错。更新时持有 Lease，停止旧控制方，等待 Pod 退出、预留副本和配额实际收敛，再启动新控制方。启动失败后仅在确认新控制方已退出时恢复 fixed，并保留失败记录。无法确认退出时检查 `switch-failure.json` 和 `cli status`，排障后重试部署。
+
+从就绪的 fixed 运行 `python -B -m cli status --check --checks autoscaler` 可单独验收 B2。该项会切换控制方、校验运行身份和手动 scale 互斥，并回到 fixed 核对预留，不执行清空数据的 restore。默认八项保持原范围。
 
 ## 证据与范围
 

@@ -23,12 +23,14 @@
 - 仅支持 cgroup v2，cgroup v1 环境不适用。
 - 预算是运行时修改，不是声明式配置；集群重建后必须重新执行 `build`。
 
-## Docker Desktop 镜像存储兼容
+## Docker Desktop 镜像存储
+
+- `docker-image-store` 失败时，按[前置条件](../SKILL.md#前置条件)核对 Docker context 和存储标记。使用经典存储的机器需在 Docker Desktop 设置中启用 containerd 镜像存储，应用并重启后再核对。脚本不会更改该设置。
+- 切换会暂时隐藏旧存储中的镜像和容器。已有集群时先保留需要的数据和运行证据，确认旧集群与网络的归属。切换后若节点不可见，不要直接删除 ownership 标记或重建同名集群。需要访问旧数据时切回原存储处理。
 
 - `content digest sha256:... not found`：可能是多平台索引引用了本地未下载的内容。helper、商城及 Metrics Server 共用单平台归档入口，不再直接调用 `kind load docker-image`。参见 [kind 已知问题](https://kind.sigs.k8s.io/docs/user/known-issues/#unable-to-kind-load-docker-images)。
 - API 能力不足：查看 `image-transport.json`，升级 Docker Client/Server，使两端 API 均满足 1.48+，并确认 CLI 支持 save 的 `--platform`。不要退回无平台过滤的导出。平台不存在/内容不全时，按原批准引用补齐该平台镜像后重试。参见 [Docker save 文档](https://docs.docker.com/reference/cli/docker/image/save/)。
 - 拉取时报 `unexpected media type application/octet-stream`：与导入故障分别处理；保存 `run.log`（CLI 为编号命令日志）、`image-transport.json`，补充 Docker Desktop 版本。脚本只对原引用有限重试，不移除摘要，不改全局配置，不自动回退外网。单平台归档不能修复注册表的拉取响应。
 - 当前没有经过验证并登记的备用国内源或可信离线镜像包，因此失败后明确阻塞。后续采用离线包必须先登记来源、原镜像摘要、平台与归档 SHA256，接收端校验包哈希及加载后的镜像身份；不能仅凭同名标签替换锁定镜像。
-- 临时规避可由操作者手动关闭 Docker Desktop 的 containerd 镜像存储。切换后原存储中的镜像和容器会暂时隐藏，切回才可再次访问；脚本不会替操作者切换。组员报告切换有效，本次没有独立复现该故障，不能推断所有 Windows 新安装都受影响。
 
-实机验收需在 overlay2 与 containerd 两种后端分别记录 Desktop/Engine/API/kind 版本、存储信息、目标平台和日志；覆盖节点准备、helper 导入、源码构建与商城部署，以及此前失败的多平台镜像在所有目标节点创建 Pod。离线测试只能验证命令编排和失败处理，不能替代这些实测。
+实机验收统一在 containerd 镜像存储下记录 Desktop/Engine/API/kind 版本、存储信息、目标平台和日志，覆盖节点准备、helper 导入、源码构建与商城部署，以及此前失败的多平台镜像在所有目标节点创建 Pod。离线测试只能验证命令编排和失败处理。

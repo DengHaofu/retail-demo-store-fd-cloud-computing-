@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from decimal import Decimal
 
+from lib.config import ConfigError
 from lib.kubernetes import effective_requests, quantity, read_resources
 
 from . import Environment, command_run, require, utc
-from .modes import control_usage, live_mode
+from .modes import autoscaler, control_usage, live_mode
 
 
 def snapshot(env: Environment) -> dict:
@@ -19,8 +20,10 @@ def snapshot(env: Environment) -> dict:
     workloads = env.cluster.get("deployments", namespace=env.namespace)["items"]
     stateful = env.cluster.get("statefulsets", namespace=env.namespace)["items"]
     hpas = env.cluster.get("hpa", namespace=env.namespace)["items"]
-    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
-    controller_pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns) if controller else []
+    controller = autoscaler.status(env)["controller"]
+    usage = control_usage(env)
+    controller["usage"] = [row for row in usage["samples"]
+                           if row["namespace"] == env.control_ns and row["pod"].startswith(env.controller + "-")]
     replicas = {}
     for workload in workloads + stateful:
         replicas[workload["metadata"]["name"]] = {
@@ -38,16 +41,21 @@ def snapshot(env: Environment) -> dict:
             "current": item.get("status", {}).get("currentReplicas"),
             "conditions": item.get("status", {}).get("conditions", []),
         } for item in hpas],
-        "controller": {
-            "desired": controller["spec"].get("replicas") if controller else 0,
-            "actual": controller.get("status", {}).get("replicas") if controller else 0,
-            "ready": controller.get("status", {}).get("readyReplicas") if controller else 0,
-            "pods": [pod["metadata"]["uid"] for pod in controller_pods],
-        },
+        "controller": controller,
         "replicas": replicas,
-        "controlUsage": control_usage(env),
+        "controlUsage": usage,
         "metricsApiInstalled": bool(env.cluster.apiservice("v1beta1.metrics.k8s.io")),
     }
+
+
+def _reported_parameters(env: Environment) -> dict:
+    params = {mode: env.params(mode) for mode in ("fixed", "hpa")}
+    try:
+        params["autoscaler"] = env.params("autoscaler")
+    except ConfigError as error:
+        # A broken local B2 file must not block diagnostics or switching back to B0/B1.
+        params["autoscaler"] = {"unavailable": str(error)}
+    return params
 
 
 def budget_snapshot(env: Environment) -> dict:
@@ -99,7 +107,7 @@ def budget_snapshot(env: Environment) -> dict:
         "passed": True, "observedAt": utc().isoformat(),
         "businessQuota": quota, "controlReserved": env.control_plane["controlRequests"],
         "nodeResources": data["nodeResources"], "categories": categories,
-        "parameters": {"fixed": env.params("fixed"), "hpa": env.params("hpa"), "autoscaler": env.params("autoscaler")},
+        "parameters": _reported_parameters(env),
         "controlUsage": control_usage(env),
         "note": "Control reservation is counted once; requests budget is not actual usage. Formal parameters await S0.",
     }

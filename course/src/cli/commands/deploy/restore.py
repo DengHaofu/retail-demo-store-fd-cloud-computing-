@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from . import OWNER, Environment, command_run, require, utc
 from . import probes, status
-from .modes import stop_controllers
+from .modes import set_reservation, stop_controllers
 
 
 def restore_data(env: Environment) -> dict:
@@ -26,7 +26,8 @@ def restore_data(env: Environment) -> dict:
         reference = pv["spec"]["claimRef"]
         require(reference["namespace"] == env.namespace and reference["uid"] == claim["metadata"]["uid"],
                 "PV ownership changed")
-    existing_catalog = env.state().get("catalogFingerprint")
+    deployed = env.state()
+    existing_catalog = deployed.get("catalogFingerprint")
     if not existing_catalog:
         existing_catalog = probes.catalog_fingerprint(env)
     env.state("restoring", mode=None, error=None, catalogFingerprint=existing_catalog)
@@ -86,8 +87,7 @@ def restore_data(env: Environment) -> dict:
             env.cluster.scale("deployment", name, replicas, namespace=env.namespace)
         for name in env.business_services:
             env.cluster.wait_workload("deployment", name, namespace=env.namespace)
-        env.cluster.scale("deployment", env.reservation, int(fixed["reservationReplicas"]), namespace=env.control_ns)
-        env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns)
+        set_reservation(env, "fixed")
         counts = probes.data_counts(env)
         require(all(value == 0 for value in counts.values()), f"Restore did not empty business data: {counts}")
         require(probes.catalog_fingerprint(env) == existing_catalog, "Fixed catalog changed")
@@ -95,8 +95,12 @@ def restore_data(env: Environment) -> dict:
         before_ids = {(claim["metadata"]["uid"], claim["spec"]["volumeName"]) for claim in before_volumes}
         require(before_ids == {(claim["metadata"]["uid"], claim["spec"]["volumeName"]) for claim in after_volumes},
                 "Restore replaced PVC/PV")
+        # Restore scales existing workloads. Only retain hashes for an unchanged fixed baseline.
+        hashes = {}
+        if deployed.get("mode") == "fixed" and deployed.get("paramsSha256") == env.params_sha256("fixed"):
+            hashes = {key: deployed[key] for key in ("paramsSha256", "manifestSha256") if key in deployed}
         env.state("ready", mode="fixed", error=None, lastResetAt=utc().isoformat(),
-                  catalogFingerprint=existing_catalog)
+                  catalogFingerprint=existing_catalog, **hashes)
         return env.save("restore-after", {
             "passed": True, "mode": "fixed", "dataCounts": counts,
             "preservedPVCs": sorted(expected), "catalogFingerprint": existing_catalog,

@@ -1,16 +1,16 @@
 """声明式部署入口：首次安装、已有环境恢复或切换模式。"""
 from __future__ import annotations
 
-import json
+import time
 from collections.abc import Mapping, Sequence
 
-from lib.config import load, sha256_file
+from lib.config import load
 from lib.kubernetes import effective_requests, quantity
 
-from . import OWNER, Environment, command_run, manifest_sha256, mode_name, require
+from . import OWNER, DeploymentError, Environment, command_run, manifest_sha256, mode_name, require
 from . import images, manifest, probes, status
 from .modes import (assert_only_owner, live_mode, metrics_available,
-                    moderegistry, reservation_replicas, stop_controllers)
+                    moderegistry, reservation_replicas, set_reservation, stop_controllers)
 
 
 def render(env: Environment) -> list[Mapping]:
@@ -18,13 +18,14 @@ def render(env: Environment) -> list[Mapping]:
     return manifest.render(env)
 
 
-def preflight(env: Environment, items: Sequence[Mapping]) -> dict:
+def preflight(env: Environment, items: Sequence[Mapping], *, switching: bool = False) -> dict:
     """部署前核对节点、归属、无 HPA、配额与单节点可放置性。"""
     nodes = env.validate_cluster()
     if env.cluster.get_optional("namespace", env.namespace):
         env.ensure_namespace(env.namespace)
-        require(not env.cluster.get("hpa", namespace=env.namespace)["items"],
-                "Active HPA: stop via the mode owner first")
+        if not switching:
+            require(not env.cluster.get("hpa", namespace=env.namespace)["items"],
+                    "Active HPA: stop via the mode owner first")
     remaining = {}
     for node in nodes:
         if "node-role.kubernetes.io/control-plane" in node["metadata"].get("labels", {}):
@@ -69,15 +70,11 @@ def preflight(env: Environment, items: Sequence[Mapping]) -> dict:
     })  # type: ignore[return-value]
 
 
-def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
+def setup_lab(env: Environment) -> dict:
     """确保 Metrics Server、控制预留、控制配额与 T03 所需的 SA/RBAC 存在。"""
-    images.prepare_metrics(env)
+    local = images.prepare_metrics(env)["localRef"]
     metric = env.metrics_config
     path = env.resolve(metric["manifest"])
-    require(sha256_file(path) == metric["manifestSha256"], "Metrics manifest digest changed")
-    ref = str(metric["image"])
-    info = json.loads(env.docker_run("image", "inspect", ref))[0]
-    local = f"retail-course/metrics-server:{metric['version']}-{info['Id'].split(':')[1][:12]}"
     control_plane = [node["name"] for node in env.cluster_config["nodes"] if node["role"] == "control-plane"]
     objects = env.cluster.render_manifest(path)
     for obj in objects:
@@ -106,6 +103,20 @@ def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
     control_quota = str(env.control_plane["controlQuotaName"])
     name = env.reservation
     labels = {**OWNER, "app.kubernetes.io/name": name}
+    current = env.cluster.get_optional("deployment", name, env.control_ns)
+    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
+    active = controller and (controller["spec"].get("replicas") or
+                             env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns))
+    reservation = 0 if active else 1
+    if current:
+        require(OWNER.items() <= current["metadata"].get("labels", {}).items(), "Foreign control reservation")
+        require(current["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"] == reserve,
+                "Control reservation budget mismatch")
+    quota = env.cluster.get_optional("resourcequota", control_quota, env.control_ns)
+    if quota:
+        require(OWNER.items() <= quota["metadata"].get("labels", {}).items()
+                and quota["spec"]["hard"] == {"requests." + k: v for k, v in reserve.items()},
+                "Unexpected control quota")
     control_objects = [
         {"apiVersion": "v1", "kind": "ResourceQuota",
          "metadata": {"name": control_quota, "namespace": env.control_ns, "labels": OWNER},
@@ -123,8 +134,12 @@ def setup_lab(env: Environment, *, reservation: int = 1) -> dict:
                                       "imagePullPolicy": "Never", "command": ["sleep", "2147483647"],
                                       "resources": {"requests": reserve, "limits": {"memory": reserve["memory"]}}}]}}}},
     ]
-    env.cluster.apply(control_objects, dry_run=False)
-    env.cluster.wait_workload("deployment", name, namespace=env.control_ns)
+    # Bootstrap missing objects only. Never resize the reservation before handoff.
+    missing = [obj for obj, existing in zip(control_objects, (quota, current)) if not existing]
+    if missing:
+        env.cluster.apply(missing, dry_run=False)
+    if not current:
+        env.cluster.wait_workload("deployment", name, namespace=env.control_ns, replicas=reservation)
     setup_b2_contract(env)
     env.cluster.wait_for("Metrics API ready", lambda: metrics_available(env), timeout=150)
     return env.save("lab", {"reservation": name, "requests": reserve, "metrics": {"localRef": local}})  # type: ignore[return-value]
@@ -170,7 +185,7 @@ def setup_b2_contract(env: Environment) -> dict:
         "requests": env.control_plane["controlRequests"], "strategy": "Recreate", "replicas": 1,
         "entrypoint": ["python", "-B", "-m", "autoscaler.main", "start", "--config", "<container-config-path>"],
         "shutdownContract": "SIGTERM-quiesce-before-exit",
-        "status": "RBAC/contract ready; real controller image, implementation and integration pending T03",
+        "status": "RBAC applied",
     })  # type: ignore[return-value]
 
 
@@ -192,7 +207,23 @@ def install_baseline(env: Environment, items: Sequence[Mapping]) -> dict:
     return verify(env)
 
 
+class RolloutPending(DeploymentError):
+    """A snapshot taken while the controller is changing replica counts."""
+
+
 def verify(env: Environment) -> dict:
+    deadline = time.monotonic() + env.cluster.operation_timeout_seconds
+    while True:
+        try:
+            return _verify_once(env)
+        except RolloutPending:
+            if live_mode(env) not in ("autoscaler", "hpa") or time.monotonic() >= deadline:
+                raise
+            env.check_lease()
+            time.sleep(2)
+
+
+def _verify_once(env: Environment) -> dict:
     catalog = env.catalog()
     pods = env.cluster.get("pods", namespace=env.namespace)["items"]
     pvc = env.cluster.get("pvc", namespace=env.namespace)["items"]
@@ -210,14 +241,15 @@ def verify(env: Environment) -> dict:
             and all(claim["status"]["phase"] == "Bound" for claim in pvc), "PVCs are not bound")
     active = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")
               and pod["status"]["phase"] not in ("Succeeded", "Failed")]
-    require(all(any(condition["type"] == "Ready" and condition["status"] == "True"
-                    for condition in pod["status"].get("conditions", [])) for pod in active),
-            "Pods are not all Ready")
+    ready = [pod for pod in active if any(condition["type"] == "Ready" and condition["status"] == "True"
+                                          for condition in pod["status"].get("conditions", []))]
+    images.verify_running_images(env, load(env.image_lock_path)["images"], deployments + stateful, ready)
     mode = live_mode(env)
     require(mode in ("fixed", "hpa", "autoscaler"), "Platform has incomplete or conflicting controller state")
     desired_total = 0
     fixed = env.params("fixed")["replicas"]
     hpa_params = env.params("hpa")
+    pending = []
     for workload in deployments + stateful:
         name = workload["metadata"]["name"]
         desired = workload["spec"].get("replicas", 1)
@@ -233,10 +265,13 @@ def verify(env: Environment) -> dict:
             require(desired == int(catalog.baseline_replicas[name]),
                     "Baseline replica allocation changed: " + name)
         status_obj = workload.get("status", {})
-        require(status_obj.get("observedGeneration", 0) >= workload["metadata"]["generation"]
-                and status_obj.get("replicas", 0) == desired
-                and status_obj.get("readyReplicas", 0) == desired, "Workload has not converged: " + name)
-    require(len(active) == desired_total, "Unexpected active Pods")
+        if (status_obj.get("observedGeneration", 0) < workload["metadata"]["generation"]
+                or status_obj.get("replicas", 0) != desired
+                or status_obj.get("readyReplicas", 0) != desired):
+            pending.append(name)
+    if pending or len(ready) != len(active) or len(active) != desired_total:
+        raise RolloutPending(f"Workloads have not converged: {pending}, "
+                             f"ready={len(ready)}, active={len(active)}, desired={desired_total}")
     if mode == "hpa":
         import cli.commands.deploy.modes.hpa as hpa_mode
         expected_hpas = {item["metadata"]["name"]: item["spec"] for item in hpa_mode.objects(env)}
@@ -261,10 +296,27 @@ def _mode_objects(env: Environment, mode: str) -> list[Mapping]:
         import cli.commands.deploy.modes.hpa as hpa_mode
         return list(hpa_mode.objects(env))
     if mode == "autoscaler":
-        config = env.control_plane.get("controller")
-        if isinstance(config, Mapping) and config.get("manifest"):
-            return [load(env.resolve(config["manifest"]))]  # type: ignore[list-item]
+        return env.b2.objects
     return []
+
+
+def _identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> tuple[dict, list]:
+    items = [*baseline, *_mode_objects(env, mode)]
+    version = env.version_info()
+    identity = {"mode": mode, "version": version["version"], "digest": version["digest"],
+                "manifestSha256": manifest_sha256(items)}
+    if mode == "autoscaler":
+        identity.update(env.b2.identity)
+    else:
+        identity["paramsSha256"] = env.params_sha256(mode)
+    return identity, items
+
+
+def _record_identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> dict:
+    identity, items = _identity(env, mode, baseline)
+    env.save("rendered-manifest", {"sha256": identity["manifestSha256"], "items": items})
+    env.state("ready", **identity, error=None)
+    return identity
 
 
 def switch(env: Environment, target: str) -> dict:
@@ -272,22 +324,51 @@ def switch(env: Environment, target: str) -> dict:
     target = mode_name(target)
     before = status.snapshot(env)
     require(before.get("mode") not in ("restoring", "restore-failed"), "Restore must complete before enabling controllers")
+    env.check_lease()
     module = moderegistry()[target]
     module.check(env)
     render_items = render(env)
+    reservation_replicas(env, target)
+    preflight(env, render_items, switching=True)
+    env.cluster.apply(render_items, dry_run=True)
+    if target == "hpa":
+        env.cluster.apply(_mode_objects(env, target), dry_run=True)
     env.save("mode-before", before)
     env.state("switching", requestedMode=target, error=None)
+    stopped = False
     try:
         stop_controllers(env)
-        preflight(env, render_items)
+        stopped = True
+        set_reservation(env, target)
+        env.check_lease()
         install_baseline(env, render_items)
         module.start(env)
-        env.state("ready", mode=target, error=None)
-        after = status.snapshot(env)
         assert_only_owner(env, target)
+        verify(env)
+        if target == "autoscaler":
+            module.verify(env)
+        _record_identity(env, target, render_items)
+        after = status.snapshot(env)
         return env.save("mode-after", {"passed": True, **after})  # type: ignore[return-value]
     except Exception as error:
-        env.state("switch-failed", error=str(error))
+        # Never start a second writer after an unconfirmed shutdown.
+        failure = {"requestedMode": target, "error": str(error), "previousStopped": stopped}
+        if stopped:
+            try:
+                stop_controllers(env)
+                env.state("switching", **failure)
+                set_reservation(env, "fixed")
+                install_baseline(env, render_items)
+                moderegistry()["fixed"].start(env)
+                _record_identity(env, "fixed", render_items)
+                failure["recoveredMode"] = "fixed"
+            except Exception as recovery:
+                failure["recoveryError"] = str(recovery)
+        env.save("switch-failure", failure)
+        if "recoveredMode" in failure:
+            env.state("ready", requestedMode="fixed", lastSwitchFailure=failure)
+        else:
+            env.state("switch-failed", **failure)
         raise
 
 
@@ -297,62 +378,63 @@ def run(*, mode: str = "fixed", smoke: bool = False) -> dict:
 
 def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
     target = mode_name(mode)
+    require(not smoke or target != "autoscaler", "--smoke requires fixed or hpa mode")
     with env.mutation():
         env.validate_cluster()
         saved = env.state()
         require(saved.get("phase") not in ("restoring", "restore-failed"),
                 "Restore must complete before deploying")
         current = live_mode(env)
-        images.prepare(env)
-        target_reservation = reservation_replicas(env, target)
+        prepared = images.prepare(env)
+        items = render(env)
+        reservation_replicas(env, target)
+        if target == "autoscaler":
+            # Avoid touching the lab if image build or policy parsing fails.
+            _ = env.b2
         if current == "missing":
             env.ensure_namespace(env.namespace)
-            setup_lab(env, reservation=target_reservation)
-            items = render(env)
+            setup_lab(env)
+            if target == "autoscaler":
+                moderegistry()[target].check(env)
             preflight(env, items)
+            set_reservation(env, "fixed")
             install_baseline(env, items)
             moderegistry()["fixed"].start(env)
             if target != "fixed":
                 switch(env, target)
         else:
-            setup_lab(env, reservation=target_reservation)
+            setup_lab(env)
             if target != current:
                 switch(env, target)
             elif target == "fixed":
-                items = render(env)
                 preflight(env, items)
+                set_reservation(env, "fixed")
                 install_baseline(env, items)
                 moderegistry()["fixed"].start(env)
             else:
-                moderegistry()[target].check(env)
-                assert_only_owner(env, target)
+                desired, _ = _identity(env, target, items)
+                if any(saved.get(key) != value for key, value in desired.items()):
+                    switch(env, target)
+                else:
+                    moderegistry()[target].check(env)
+                    if target == "autoscaler":
+                        moderegistry()[target].verify(env)
+                    else:
+                        assert_only_owner(env, target)
         verification = verify(env)
         require(live_mode(env) == target, f"Requested controller ownership not established: {live_mode(env)}")
-        fixed_items = render(env)
-        mode_items = _mode_objects(env, target)
-        manifest_hash = manifest_sha256(list(fixed_items) + list(mode_items))
-        version = env.version_info()
-        params_hash = env.params_sha256(target)
-        env.save("rendered-manifest", {"sha256": manifest_hash, "items": list(fixed_items) + list(mode_items)})
         budget = status.budget_snapshot(env)
         shopping = None
         if smoke:
-            require(target in ("fixed", "hpa"), "--smoke requires fixed or hpa mode")
             require(live_mode(env) == target, "Shopping smoke requires a stable mode")
             shopping = probes.smoke(env)
         payload = {
-            "mode": target,
-            "version": version["version"],
-            "digest": version["digest"],
-            "images": version["images"],
-            "paramsSha256": params_hash,
-            "manifestSha256": manifest_hash,
+            **_record_identity(env, target, items),
+            "images": prepared["images"],
             "evidence": env.evidence_rel(),
             "verification": verification,
             "budget": budget,
             "smoke": shopping,
         }
-        env.state("ready", mode=target, error=None, version=payload["version"],
-                  digest=payload["digest"], paramsSha256=params_hash, manifestSha256=manifest_hash)
         env.save("result", {"passed": True, **payload})
         return payload

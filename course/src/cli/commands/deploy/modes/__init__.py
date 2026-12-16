@@ -7,7 +7,7 @@ from typing import Protocol
 from lib.kubernetes import quantity
 from cli.services.state import read_control_mode
 
-from .. import Environment, DeploymentError, require
+from .. import Environment, OWNER, require
 
 CHECKS = ("fixed", "hpa", "autoscaler")
 
@@ -61,14 +61,10 @@ def stop_controllers(env: Environment) -> dict:
     for item in hpas:
         env.cluster.delete("hpa", item["metadata"]["name"], namespace=env.namespace)
     require(not env.cluster.get("hpa", namespace=env.namespace)["items"], "HPA deletion not confirmed")
-    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
-    if controller:
-        env.cluster.scale("deployment", env.controller, 0, namespace=env.control_ns)
-        env.cluster.wait_workload("deployment", env.controller, namespace=env.control_ns, replicas=0)
-    require(not env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns),
-            "Controller shutdown not confirmed")
+    from . import autoscaler
+    stopped = autoscaler.stop(env)
     return {"hpasDeleted": [item["metadata"]["name"] for item in hpas],
-            "controllerStopped": bool(controller)}
+            "controllerStopped": stopped["controllerStopped"]}
 
 
 def assert_only_owner(env: Environment, mode: str) -> dict:
@@ -100,7 +96,27 @@ def reservation_replicas(env: Environment, mode: str) -> int:
     value = env.params(mode).get("reservationReplicas")
     require(isinstance(value, int) and not isinstance(value, bool) and value >= 0,
             f"{mode}: reservationReplicas must be a non-negative integer")
+    require(value == (0 if mode == "autoscaler" else 1), f"{mode}: invalid control reservation")
     return value
+
+
+def set_reservation(env: Environment, mode: str) -> None:
+    """Called only after the previous controller has completely exited."""
+    env.check_lease()
+    count = reservation_replicas(env, mode)
+    current = env.cluster.get("deployment", env.reservation, namespace=env.control_ns)
+    require(OWNER.items() <= current["metadata"].get("labels", {}).items(), "Foreign control reservation")
+    if current["spec"].get("replicas") != count:
+        env.cluster.scale("deployment", env.reservation, count, namespace=env.control_ns)
+    env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns, replicas=count)
+
+    def released():
+        quota = env.cluster.get("resourcequota", env.control_plane["controlQuotaName"], namespace=env.control_ns)
+        used = quota.get("status", {}).get("used", {})
+        return all("requests." + key in used and quantity(used["requests." + key]) == count * quantity(value)
+                   for key, value in env.control_plane["controlRequests"].items())
+
+    env.cluster.wait_for("control quota accounting", released)
 
 
 def control_usage(env: Environment) -> dict:

@@ -159,6 +159,13 @@ def read_state(env: "Environment") -> dict:
 def write_state(env: "Environment", phase: str, **details: object) -> dict:
     """记录阶段与诊断字段；必须持有 Lease。"""
     env.check_lease()
-    value = {**read_state(env), **details, "phase": phase, "updatedAt": utc().isoformat()}
+    previous = read_state(env)
+    if "mode" in details and details["mode"] != previous.get("mode"):
+        # Stopping/restoring can change the owner without deploying the new mode.
+        previous.pop("paramsSha256", None)
+        previous.pop("manifestSha256", None)
+        previous.pop("controllerConfigSha256", None)
+        previous.pop("controllerImageDigest", None)
+    value = {**previous, **details, "phase": phase, "updatedAt": utc().isoformat()}
     env.cluster.apply([_state_object(env, value)], dry_run=False)
     return value

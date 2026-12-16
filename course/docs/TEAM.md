@@ -10,7 +10,7 @@
 | A01 | 同一组对比实验固定节点数量、CPU 与内存规格，不通过节点扩容解决压力。 |
 | A02 | 四人、约两周；容量管理为主线，覆盖两个伸缩服务，连续性为其中一个服务的配套验证。 |
 | A03 | 实验环境采用本地部署，D 在同一套本地 Kubernetes 集群统一运行实验、采集数据。 |
-| A04 | 单机三个节点（1 控制平面 + 2 工作节点），CPU/内存规格由 [cluster.json](../skills/kind-cluster/assets/cluster.json) 的 `nodes[]` 唯一登记；运行载体为 Docker Desktop + kind 容器节点，容器节点须先完成 Allocatable 预算校正，节点资源目标不变，正式对照仍须遵守 A01。 |
+| A04 | 单机三个节点（1 控制平面 + 2 工作节点），CPU/内存规格由 [cluster.json](../skills/kind-cluster/assets/cluster.json) 的 `nodes[]` 唯一登记。开发、复现和正式实验统一使用 Docker Desktop 的 containerd 镜像存储。kind 容器节点须先完成 Allocatable 预算校正，节点资源目标不变，正式对照仍须遵守 A01。 |
 | A05 | 使用 kind（内部由 kubeadm 引导）搭建集群，kind/Kubernetes 版本与集群镜像由 [cluster.json](../skills/kind-cluster/assets/cluster.json) 锁定；商城采用 AWS Containers Retail Sample 官方发布 YAML 加 Kustomize 本地覆盖，与仓库根目录 Retail Demo Store 源码区分。官方镜像基线及二次开发后的自建镜像分别登记来源与版本，具体锁文件与部署入口由 [T01](tasks/T01_实验平台需求.md) 统一维护。 |
 | A06 | 原 16GB 宿主机 + 三台 VirtualBox 虚拟机的方案已停用，仅保留为课程过程材料，不入库；复现方案按 16GB 宿主机设计，16GB 实测仍待验证；kind 节点运行在 Docker Desktop 的 WSL2 虚拟机内，共享内核。 |
 | A07 | 商城保留 UI、Catalog、Carts、Checkout、Orders，使用 DynamoDB Local、Redis、PostgreSQL 共享后端；Catalog 使用原生内存 SQLite 及固定商品数据，关闭 MySQL 和 RabbitMQ。模拟支付与配送不作为真实下游证据。 |
@@ -119,8 +119,9 @@ T01 商城集成入口见 [T01 的部署交付说明](tasks/T01_实验平台需�
 
 ## 平台当前状态
 
-- 已交付并验证的能力：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、CPU HPA 扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server，以及 Docker Desktop + WSL 重启恢复。部署入口已完成经典与 containerd 两种 Docker 镜像存储的部署回归。
-- 待完成或验证：T03 真实控制器与 B2 联调、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。部署回归不替代完整 `status --check`；正式实验前由 D 在统一实验环境确认平台验收结果。
+- 已交付并验证的能力：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、CPU HPA 扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server，以及 Docker Desktop + WSL 重启恢复。后续部署验收按 A04 执行。
+- 2026-12-14，A 使用 #11 的 `8e18418` 在独立开发命名空间验证了 B2 切换、控制预留、配置更新、决策采集和专项验收。见 [A 的接入记录](log/20261214-A-b2-platform-integration.md)。该结果仅覆盖开发参数与所测版本。
+- 待完成或验证：T03 修正后与 A 合并复验、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。部署回归不替代完整 `status --check`；正式实验前由 D 在统一实验环境确认平台验收结果。
 - 环境状态与复现：本机集群的启停、数据与镜像存储状态由使用者通过 CLI 核对，不作为团队共享状态登记。部署、恢复及验收入口沿 [T01](tasks/T01_实验平台需求.md) 查询。
 
 本节维护平台状态摘要；集群与商城的详细实测证据分别沿 kind 集群 skill 和 T01 部署入口查询，保存在 `course/.evidence/`，该目录不入库。基线部署与一次验收通过不代表正式对照实验完成。

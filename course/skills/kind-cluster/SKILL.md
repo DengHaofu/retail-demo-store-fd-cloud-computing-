@@ -22,7 +22,8 @@ description: 构建、复跑或核对本项目的三节点 kind 实验集群（W
 
 - Docker Desktop 运行中（Linux 引擎、cgroup v2），context 见 `docker.context`。
 - Python 3.10+，只用标准库。请保留完整仓库：脚本复用 `course/src/lib/kubernetes/images.py`。
-- Docker Client/Server API 均需 1.48+，CLI 支持 `docker image save --platform`；经典 overlay2 与 containerd 存储共用单平台归档导入路径，脚本不切换全局存储设置。
+- 按 TEAM.md A04 启用 Docker Desktop 的 containerd 镜像存储。用 `docker --context desktop-linux info --format '{{json .DriverStatus}}'` 核对输出中含有 `["driver-type","io.containerd.snapshotter.v1"]`。`check`、`build` 和 `correct` 遇到经典存储或无法识别的状态会报错，脚本不会切换全局设置。已有集群时只用上述只读命令核对存储，切换前先读[排错说明](references/troubleshooting.md#docker-desktop-镜像存储)。
+- Docker Client/Server API 均需 1.48+，CLI 支持 `docker image save --platform`。
 - kind 二进制在 `kind.binary`，SHA256 与 `kind.sha256` 一致；节点与 helper 镜像走 DaoCloud，缺失时记录阻塞、不回退外网。
 - 内存、CPU、磁盘、端口、网段等承载能力由 `check` 逐项校验，明细见 [checks.md](references/checks.md)。
 
