@@ -81,12 +81,20 @@ def healthz(board: StatusBoard) -> tuple[int, Mapping[str, object]]:
 
 
 def readyz(board: StatusBoard) -> tuple[int, Mapping[str, object]]:
-    """配置已加载且至少完成一次成功周期、且未在停止中才就绪。"""
+    """配置已加载、最近一个周期成功（含副本写入全部成功）、且未在停止中才就绪。
+
+    Ready only while the latest cycle succeeded: a cycle with a failed replica write
+    (partial or total) or a failed observe/decide stage makes the controller not ready
+    until a later cycle succeeds again.
+    """
     state = board.snapshot()
-    ready = bool(state["configLoaded"] and state["lastSuccessAt"] and not state["stopping"])
+    last = state["lastCycle"] if isinstance(state["lastCycle"], Mapping) else None
+    last_ok = bool(last and last.get("ok") is True)
+    ready = bool(state["configLoaded"] and state["lastSuccessAt"] and last_ok and not state["stopping"])
     reason = None if ready else ("stopping" if state["stopping"] else
                                  "config not loaded" if not state["configLoaded"] else
-                                 "no successful cycle yet")
+                                 "no successful cycle yet" if not state["lastSuccessAt"] else
+                                 f"last cycle failed ({last.get('stage') if last else 'unknown'})")
     return (200 if ready else 503), {"ok": ready, "reason": reason, "lastSuccessAt": state["lastSuccessAt"]}
 
 

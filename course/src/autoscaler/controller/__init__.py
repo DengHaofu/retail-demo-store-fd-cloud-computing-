@@ -121,6 +121,10 @@ class CapacityController:
                         execution = dict(self.executor.apply(changes))
                     except Exception as error:
                         execution = {name: {"status": "failed", "error": str(error)} for name in changes}
+                for name in changes:  # an executor that silently drops a target did not write it
+                    execution.setdefault(name, {"status": "failed", "error": "executor returned no result"})
+        failed = sorted(name for name, outcome in execution.items()
+                        if isinstance(outcome, Mapping) and outcome.get("status") == "failed")
 
         # Record: one JSONL line per service (observe expects `ts` + `service`).
         services: Mapping[str, Mapping[str, object]] = result["services"]  # type: ignore[assignment]
@@ -129,9 +133,14 @@ class CapacityController:
             decision["execution"] = execution.get(name, {"status": "no-change"})
             self._emit({**base, "kind": "decision", "budgetConflict": result["budget"]["conflict"],  # type: ignore[index]
                         **decision})
-        summary = {**base, "ok": True, "changes": dict(changes), "execution": execution,
+        # A cycle whose replica write failed (partly or fully) is NOT a successful cycle:
+        # it must not refresh lastSuccessAt or keep the controller ready.
+        summary = {**base, "ok": not failed, "changes": dict(changes), "execution": execution,
                    "budget": result["budget"], "services": services,
                    "durationSeconds": round(time.monotonic() - started, 3)}
+        if failed:
+            summary.update(stage="execute", failedServices=failed,
+                           error=f"replica write failed for {', '.join(failed)}")
         self._notify(summary)
         return summary
 
