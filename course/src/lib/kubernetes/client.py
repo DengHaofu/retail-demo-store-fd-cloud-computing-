@@ -70,15 +70,8 @@ def command(*, kubeconfig: Path, context: str, timeout_seconds: float) -> list[s
             f"--request-timeout={timeout_seconds:g}s"]
 
 
-def invoke(args: Sequence[str], timeout_seconds: float):
-    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=timeout_seconds + 5)
-    if result.returncode:
-        raise KubernetesError(result.stderr.strip() or result.stdout.strip())
-    return json.loads(result.stdout)
-
-
 class Cluster:
-    """带显式上下文与超时的集群访问；供 CLI 与控制器共用。"""
+    """带显式上下文与超时的宿主侧集群访问。"""
 
     def __init__(
         self,
@@ -118,10 +111,16 @@ class Cluster:
                 timeout=limit,
             )
         except subprocess.TimeoutExpired as error:
+            detail = f"timed out after {limit}s"
+            failure = KubernetesError(f"kubectl {detail}: {' '.join(full)}",
+                                      stdout=error.stdout, stderr=error.stderr)
             if self.trace:
-                self.trace(full, "", f"timed out after {limit}s", -1)
-            raise KubernetesError(f"kubectl timed out after {limit}s: {' '.join(full)}",
-                                  stdout=error.stdout, stderr=error.stderr) from error
+                self.trace(full, failure.stdout, f"{failure.stderr}\n{detail}" if failure.stderr else detail, -1)
+            raise failure from error
+        except OSError as error:
+            if self.trace:
+                self.trace(full, "", str(error), -1)
+            raise KubernetesError(f"Cannot execute kubectl: {error}", stderr=str(error)) from error
         if self.trace:
             self.trace(full, result.stdout, result.stderr, result.returncode)
         if result.returncode:
@@ -147,12 +146,12 @@ class Cluster:
             items.extend(obj["items"] if obj.get("kind") == "List" else [obj])
         return items
 
-    def get(self, resource: str, name: str | None = None, *, namespace: str | None = None,
+    def get(self, resource: str, name: str | Sequence[str] | None = None, *, namespace: str | None = None,
             all_namespaces: bool = False, selector: str | None = None) -> dict:
-        """读取对象或对象列表；不存在时由 kubectl 报错。"""
+        """读取单个或多个指定对象，省略名称则列出资源；不存在时由 kubectl 报错。"""
         args = ["get", resource]
         if name:
-            args.append(name)
+            args.extend([name] if isinstance(name, str) else name)
         if namespace:
             args += ["-n", namespace]
         if all_namespaces:
@@ -215,27 +214,30 @@ class Cluster:
         return self.run(["logs", pod, "-n", namespace, f"--since-time={since_time}"])
 
     def scale(self, kind: str, name: str, replicas: int, *, namespace: str) -> Mapping[str, object]:
-        """调整工作负载副本；部署走带 current-replicas 校验的缩放。"""
+        """按当前副本数做并发校验；Deployment 额外回读一次收敛状态。"""
+        if not namespace or not name or isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 0:
+            raise ValueError("Explicit namespace/workload and non-negative integer replicas required")
         if kind.lower() == "deployment":
-            return scale_deployment(
-                kubeconfig=self.kubeconfig,
-                context=self.context,
-                namespace=namespace,
-                deployment=name,
-                replicas=replicas,
-                timeout_seconds=self.request_timeout_seconds,
-            )
+            kind = "deployment"
         current = self.get(kind, name, namespace=namespace)
         response = json.loads(self.run([
             "scale", kind, name, "-n", namespace,
             f"--replicas={replicas}", f"--current-replicas={current['spec'].get('replicas', 1)}", "-o", "json",
         ]))
-        return {
+        result = {
             "requestAccepted": True,
-            "workload": name,
             "desiredReplicas": replicas,
             "resourceVersion": response["metadata"]["resourceVersion"],
         }
+        if kind != "deployment":
+            return {**result, "workload": name}
+        after = self.get(kind, name, namespace=namespace)
+        status = after.get("status", {})
+        actual, ready = status.get("replicas", 0), status.get("readyReplicas", 0)
+        converged = (status.get("observedGeneration", 0) >= after["metadata"]["generation"]
+                     and actual == ready == replicas)
+        return {**result, "deployment": name, "actualReplicas": actual, "readyReplicas": ready,
+                "converged": converged}
 
     def workload_pods(self, kind: str, name: str, *, namespace: str) -> list[dict]:
         """按工作负载 selector 读取 Pod；工作负载不存在返回空列表。"""
@@ -301,6 +303,23 @@ class Cluster:
     def nodes(self) -> list[dict]:
         return self.get("nodes")["items"]
 
+    def read_resources(self, *, namespace: str, deployments: Sequence[str]) -> Mapping[str, object]:
+        """读取集群节点和全量 Pod，以及指定命名空间的工作负载、配额与事件。"""
+        if not namespace or not deployments:
+            raise ValueError("Namespace and deployment names are required")
+        nodes = self.nodes()
+        pods = self.get("pods", all_namespaces=True)["items"]
+        workloads = self.get("deployments", deployments, namespace=namespace)
+        quotas = self.get("resourcequotas", namespace=namespace)["items"]
+        replica_sets = self.get("replicasets", namespace=namespace)["items"]
+        events = self.get("events", namespace=namespace)["items"]
+        return {
+            "observedAt": datetime.now(timezone.utc).isoformat(), "context": self.context, "namespace": namespace,
+            "nodes": nodes, "pods": pods, "deployments": workloads.get("items", [workloads]),
+            "nodeResources": _node_resources(nodes, pods), "namespaceQuotas": quotas,
+            "replicaSets": replica_sets, "events": events,
+        }
+
     def pod_metrics(self, namespace: str) -> dict:
         return self.get_raw(f"/apis/metrics.k8s.io/v1beta1/namespaces/{namespace}/pods")
 
@@ -311,18 +330,7 @@ class Cluster:
         return self.get_optional("apiservice", name)
 
 
-def read_resources(*, kubeconfig: Path, context: str, namespace: str,
-                   deployments: Sequence[str], timeout_seconds: float) -> Mapping[str, object]:
-    if not namespace or not deployments:
-        raise ValueError("Namespace and deployment names are required")
-    base = command(kubeconfig=kubeconfig, context=context, timeout_seconds=timeout_seconds)
-    nodes = invoke(base + ["get", "nodes", "-o", "json"], timeout_seconds)["items"]
-    pods = invoke(base + ["get", "pods", "-A", "-o", "json"], timeout_seconds)["items"]
-    workloads = invoke(base + ["get", "deployments", *deployments, "-n", namespace, "-o", "json"], timeout_seconds)
-    workloads = workloads.get("items", [workloads])
-    quotas = invoke(base + ["get", "resourcequotas", "-n", namespace, "-o", "json"], timeout_seconds)["items"]
-    replica_sets = invoke(base + ["get", "replicasets", "-n", namespace, "-o", "json"], timeout_seconds)["items"]
-    events = invoke(base + ["get", "events", "-n", namespace, "-o", "json"], timeout_seconds)["items"]
+def _node_resources(nodes: Sequence[Mapping], pods: Sequence[Mapping]) -> list[dict]:
     normalized = []
     for node in nodes:
         committed = dict.fromkeys(("cpu", "memory"), Decimal(0))
@@ -336,23 +344,22 @@ def read_resources(*, kubeconfig: Path, context: str, namespace: str,
                            "committedCpuMilli": str(committed["cpu"] * 1000), "committedMemoryBytes": str(committed["memory"]),
                            "freeCpuMilli": str((quantity(alloc["cpu"]) - committed["cpu"]) * 1000),
                            "freeMemoryBytes": str(quantity(alloc["memory"]) - committed["memory"])})
-    return {"observedAt": datetime.now(timezone.utc).isoformat(), "context": context, "namespace": namespace,
-            "nodes": nodes, "pods": pods, "deployments": workloads, "nodeResources": normalized,
-            "namespaceQuotas": quotas, "replicaSets": replica_sets, "events": events}
+    return normalized
+
+
+def _compat_cluster(kubeconfig: Path, context: str, timeout_seconds: float) -> Cluster:
+    """兼容旧入口的单一超时参数，进程上限比请求上限多 5 秒。"""
+    return Cluster(kubeconfig=kubeconfig, context=context, request_timeout_seconds=timeout_seconds,
+                   operation_timeout_seconds=timeout_seconds + 5)
+
+
+def read_resources(*, kubeconfig: Path, context: str, namespace: str,
+                   deployments: Sequence[str], timeout_seconds: float) -> Mapping[str, object]:
+    cluster = _compat_cluster(kubeconfig, context, timeout_seconds)
+    return cluster.read_resources(namespace=namespace, deployments=deployments)
 
 
 def scale_deployment(*, kubeconfig: Path, context: str, namespace: str,
                      deployment: str, replicas: int, timeout_seconds: float) -> Mapping[str, object]:
-    if not namespace or not deployment or isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 0:
-        raise ValueError("Explicit namespace/deployment and non-negative integer replicas required")
-    base = command(kubeconfig=kubeconfig, context=context, timeout_seconds=timeout_seconds)
-    before = invoke(base + ["get", "deployment", deployment, "-n", namespace, "-o", "json"], timeout_seconds)
-    response = invoke(base + ["scale", "deployment", deployment, "-n", namespace, f"--replicas={replicas}",
-                             f"--current-replicas={before['spec'].get('replicas', 1)}", "-o", "json"], timeout_seconds)
-    after = invoke(base + ["get", "deployment", deployment, "-n", namespace, "-o", "json"], timeout_seconds)
-    status = after.get("status", {})
-    converged = (status.get("observedGeneration", 0) >= after["metadata"]["generation"]
-                 and status.get("replicas", 0) == replicas and status.get("readyReplicas", 0) == replicas)
-    return {"requestAccepted": True, "deployment": deployment, "desiredReplicas": replicas,
-            "actualReplicas": status.get("replicas", 0), "readyReplicas": status.get("readyReplicas", 0),
-            "converged": converged, "resourceVersion": response["metadata"]["resourceVersion"]}
+    cluster = _compat_cluster(kubeconfig, context, timeout_seconds)
+    return cluster.scale("deployment", deployment, replicas, namespace=namespace)

@@ -79,7 +79,7 @@ class BudgetTests(unittest.TestCase):
         self.quota = {"requests.cpu": "1500m", "requests.memory": "1Gi"}
         self.cluster.get.return_value = {"spec": {"hard": self.quota}}
         self.settings = SimpleNamespace(
-            control_ns="control", context="test", kubeconfig_path=None, targets=["carts"], params=lambda mode: {},
+            control_ns="control", targets=["carts"], params=lambda mode: {},
             control_plane={"controlRequests": {"cpu": "200m", "memory": "256Mi"}},
         )
         self.catalog = SimpleNamespace(namespace="store", business_services=["carts"],
@@ -93,10 +93,11 @@ class BudgetTests(unittest.TestCase):
                      _resource_pod("terminated", "other", "1", phase="Succeeded"),
                      _resource_pod("elsewhere", "kube-system", "1", node="control-plane")],
         }
+        self.cluster.read_resources.return_value = self.resources
 
     def test_control_reservation_and_business_quota_are_counted_once(self):
-        report = state.read_budget(self.cluster, self.settings, self.catalog,
-                                   read_inventory=lambda **kw: self.resources)
+        report = state.read_budget(self.cluster, self.settings, self.catalog)
+        self.cluster.read_resources.assert_called_once_with(namespace="store", deployments=["carts"])
         self.assertEqual(report["businessQuota"], self.quota)
         self.assertEqual(report["controlReserved"], self.settings.control_plane["controlRequests"])
         self.assertEqual([pod["name"] for pod in report["categories"]["targets"]], ["carts"])
@@ -107,8 +108,7 @@ class BudgetTests(unittest.TestCase):
         self.quota["requests.cpu"] = "1501m"
         observed = []
         with self.assertRaisesRegex(ServiceError, "Shared cpu budget"):
-            state.read_budget(self.cluster, self.settings, self.catalog, read_inventory=lambda **kw: self.resources,
-                              on_resources=observed.append)
+            state.read_budget(self.cluster, self.settings, self.catalog, on_resources=observed.append)
         self.assertEqual(observed, [self.resources])
 
 
