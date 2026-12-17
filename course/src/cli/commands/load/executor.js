@@ -1,5 +1,5 @@
 // cli/load 的窗口执行器：在固定执行器 Pod 内以 `node` 运行（脚本经 stdin 传入）。
-// PARAMS 由 runner 注入：{windowSeconds, drainSeconds, ratesPerSecond, timeoutMs,
+// PARAMS 由 cli.services.load 注入：{windowSeconds, drainSeconds, ratesPerSecond, timeoutMs,
 //   maxConcurrency, mix:{browse,cart,checkout}, endpoints:{catalog,carts,ui}}
 // 每个窗口输出一行 JSON 到 stdout（最后一行为结果），日志走 stderr。
 'use strict';

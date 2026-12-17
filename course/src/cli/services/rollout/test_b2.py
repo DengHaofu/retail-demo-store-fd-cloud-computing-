@@ -1,12 +1,13 @@
 """Offline contract tests for the integration between the platform and T03."""
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from cli.services.settings import ProjectSettings
 from lib.config import ConfigError, sha256_bytes
 
-from . import DeploymentError, deploy, status
+from cli.services import ServiceError as DeploymentError, state
+from cli.services.manifests import render_manifest
 from .modes import autoscaler
 
 
@@ -18,11 +19,10 @@ class ConfigTests(unittest.TestCase):
                              control_plane=self.settings.control_plane)
         self.params = self.settings.params("autoscaler")
         self.env.params.side_effect = lambda mode: self.params if mode == "autoscaler" else self.settings.params(mode)
-        self.env.version_info.return_value = {"version": "v1", "digest": "store"}
 
     def test_invalid_b2_file_does_not_break_baseline_reports(self):
         self.env.params.side_effect = [{"reservationReplicas": 1}, {"minReplicas": 1}, ConfigError("bad JSON")]
-        report = status._reported_parameters(self.env)
+        report = state.reported_parameters(self.env.params)
         self.assertEqual(report["fixed"]["reservationReplicas"], 1)
         self.assertEqual(report["hpa"]["minReplicas"], 1)
         self.assertEqual(report["autoscaler"]["unavailable"], "bad JSON")
@@ -49,9 +49,11 @@ class ConfigTests(unittest.TestCase):
         self.env.cluster.render_manifest.return_value = [{
             "kind": "Deployment", "metadata": {"labels": {"label": label}},
             "spec": {"replicas": 1, "strategy": {"type": "Recreate"}, "template": {"metadata": {}, "spec": pod}}}]
-        with patch.object(autoscaler.controller_image, "prepare", return_value={"localRef": "tag", "configDigest": digest}):
-            self.env.b2 = autoscaler.prepare(self.env)
-        identity, objects = deploy._identity(self.env, "autoscaler", [])
+        images = {"images": [], "controller": {"localRef": "tag", "configDigest": digest}}
+        catalog = MagicMock(items=[], workload_names=set())
+        spec = render_manifest("autoscaler", images, catalog=catalog, control=self.env, version="v1")
+        self.env.b2 = spec.b2
+        identity, objects = spec.identity, spec.mode_objects
         text = objects[0]["data"]["config.json"]
         self.assertEqual(json.loads(text)["namespace"], self.env.namespace)
         self.assertNotIn("reservationReplicas", json.loads(text))

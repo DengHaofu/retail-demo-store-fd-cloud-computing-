@@ -16,6 +16,13 @@ DEFAULT_OPERATION_TIMEOUT_SECONDS = 120
 class KubernetesError(RuntimeError):
     """集群访问失败；错误信息带命令与输出，不降级为空结果。"""
 
+    def __init__(self, message: str, *, stdout: str | bytes | None = None,
+                 stderr: str | bytes | None = None) -> None:
+        super().__init__(message)
+        # TimeoutExpired 即便在 text 模式下也可能携带未完整解码的字节。
+        self.stdout = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout or ""
+        self.stderr = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr or ""
+
 
 def quantity(value: str | int) -> Decimal:
     text = str(value)
@@ -113,12 +120,14 @@ class Cluster:
         except subprocess.TimeoutExpired as error:
             if self.trace:
                 self.trace(full, "", f"timed out after {limit}s", -1)
-            raise KubernetesError(f"kubectl timed out after {limit}s: {' '.join(full)}") from error
+            raise KubernetesError(f"kubectl timed out after {limit}s: {' '.join(full)}",
+                                  stdout=error.stdout, stderr=error.stderr) from error
         if self.trace:
             self.trace(full, result.stdout, result.stderr, result.returncode)
         if result.returncode:
             detail = (result.stderr.strip() or result.stdout.strip())[-2000:]
-            raise KubernetesError(f"kubectl failed ({result.returncode}): {detail}")
+            raise KubernetesError(f"kubectl failed ({result.returncode}): {detail}",
+                                  stdout=result.stdout, stderr=result.stderr)
         return result.stdout
 
     def render_kustomize(self, overlay: Path) -> list[Mapping]:
@@ -194,9 +203,16 @@ class Cluster:
         return self.run(args, timeout=timeout)
 
     def exec(self, namespace: str, target: str, command: Sequence[str], *,
-             timeout: float | None = None) -> str:
+             timeout: float | None = None, stdin: str | None = None) -> str:
         """在 Pod/Deployment 中执行命令并返回 stdout。"""
-        return self.run(["exec", "-n", namespace, target, "--", *command], timeout=timeout)
+        args = ["exec", "-n", namespace, target, "--", *command]
+        if stdin is not None:
+            args.insert(1, "-i")
+        return self.run(args, stdin=stdin, timeout=timeout)
+
+    def logs(self, namespace: str, pod: str, *, since_time: str) -> str:
+        """获取指定 Pod 自 RFC 3339 时间戳起的日志。"""
+        return self.run(["logs", pod, "-n", namespace, f"--since-time={since_time}"])
 
     def scale(self, kind: str, name: str, replicas: int, *, namespace: str) -> Mapping[str, object]:
         """调整工作负载副本；部署走带 current-replicas 校验的缩放。"""

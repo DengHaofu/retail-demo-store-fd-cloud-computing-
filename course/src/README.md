@@ -31,12 +31,12 @@ flowchart LR
 
 1. `lib` 只用标准库，不导入业务包。传输和存储实现留在这一层。
 2. 集群访问、指标、落盘、配置与哈希分别经 `lib.kubernetes`、`lib.metrics`、`lib.storage`、`lib.config`。
-3. 命令流程归 `cli.commands`，共享会话、事件和记录规则归 `cli.services`。服务不导入命令，各命令子包不互相导入。
+3. 命令流程归 `cli.commands`，共享会话、业务操作、事件和记录规则归 `cli.services`。服务不导入命令，各命令子包不互相导入。
 4. `autoscaler` 的 `core`、`ports` 零依赖。`controller` 只依赖这两层，`adapters` 是接入 `lib` 的唯一入口，`api` 只读控制器快照。
 5. `experiments` 仅以子进程调用 CLI，可用 `lib` 处理记录与清单。禁止导入 `cli` 或 `autoscaler`、直连集群或直接修改副本。
 6. 模式由代码定义，参数由数据提供。CLI 不把参数硬编码进清单，也不把清单写进代码。
 7. 外部工具通过 CLI 获取集群状态、服务与 Pod 视图、事件和窗口指标，不直接调用 kubectl 或集群 API 取数。
-8. `test_<模块>.py` 与被测模块同包，例如 `cli/commands/deploy/test_manifest.py`。统一用 `unittest discover`，不另设 `tests/` 或模块清单。测试只做离线断言，不访问集群、不写证据目录。
+8. `test_<模块>.py` 与被测模块同包，例如 `cli/services/test_manifest.py`。统一用 `unittest discover`，不另设 `tests/` 或模块清单。测试只做离线断言，不访问集群、不写证据目录。
 
 ## 2. libs
 

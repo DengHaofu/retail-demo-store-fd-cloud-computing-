@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .. import DeployContext, require
-from . import assert_only_owner, metrics_available
+from cli.services import require
+from . import Control, assert_only_owner, metrics_available
 
 
-def _params(env: DeployContext) -> Mapping[str, object]:
-    params = env.params("hpa")
+def _params(control: Control) -> Mapping[str, object]:
+    params = control.params("hpa")
     for key in ("minReplicas", "maxReplicas", "cpuUtilization",
                 "scaleUpPeriodSeconds", "scaleDownWindowSeconds", "scaleDownPeriodSeconds"):
         value = params.get(key)
@@ -19,12 +19,12 @@ def _params(env: DeployContext) -> Mapping[str, object]:
     return params
 
 
-def objects(env: DeployContext) -> list[dict]:
-    params = _params(env)
+def objects(control: Control) -> list[dict]:
+    params = _params(control)
     return [{
         "apiVersion": "autoscaling/v2",
         "kind": "HorizontalPodAutoscaler",
-        "metadata": {"name": name + "-cpu", "namespace": env.namespace,
+        "metadata": {"name": name + "-cpu", "namespace": control.namespace,
                      "labels": {"course.retail/managed-by": "environment"}},
         "spec": {
             "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
@@ -45,49 +45,52 @@ def objects(env: DeployContext) -> list[dict]:
                                             "periodSeconds": params["scaleDownPeriodSeconds"]}]},
             },
         },
-    } for name in env.targets]
+    } for name in control.targets]
 
 
-def check(env: DeployContext) -> Mapping[str, object]:
+def check(control: Control) -> Mapping[str, object]:
     """HPA 需要可用的 Metrics API；不通过时保留当前模式。"""
-    params = _params(env)
-    require(metrics_available(env), "Metrics unavailable; preserving current mode")
+    params = _params(control)
+    require(metrics_available(control), "Metrics unavailable; preserving current mode")
     return {"passed": True, "mode": "hpa", "params": params}
 
 
-def start(env: DeployContext) -> Mapping[str, object]:
-    env.check_lease()
-    check(env)
-    fixed = env.params("fixed")["replicas"]
-    for name in env.targets:
-        env.cluster.scale("deployment", name, int(fixed[name]), namespace=env.namespace)
-    for name in env.targets:
-        env.cluster.wait_workload("deployment", name, namespace=env.namespace)
-    env.cluster.apply(objects(env), dry_run=False)
+def start(control: Control) -> Mapping[str, object]:
+    control.check_lease()
+    check(control)
+    fixed = control.params("fixed")["replicas"]
+    for name in control.targets:
+        control.check_lease()
+        control.cluster.scale("deployment", name, int(fixed[name]), namespace=control.namespace)
+    for name in control.targets:
+        control.cluster.wait_workload("deployment", name, namespace=control.namespace)
+    control.check_lease()
+    control.cluster.apply(control.hpas, dry_run=False)
 
     def observed():
-        items = env.cluster.get("hpa", namespace=env.namespace)["items"]
-        return (len(items) == len(env.targets)
+        items = control.cluster.get("hpa", namespace=control.namespace)["items"]
+        return (len(items) == len(control.targets)
                 and all(item.get("status", {}).get("desiredReplicas") is not None for item in items))
 
-    env.cluster.wait_for("HPA status observed", observed, timeout=90)
-    return assert_only_owner(env, "hpa")
+    control.cluster.wait_for("HPA status observed", observed, timeout=90)
+    return assert_only_owner(control, "hpa")
 
 
-def stop(env: DeployContext) -> Mapping[str, object]:
-    env.check_lease()
-    items = env.cluster.get("hpa", namespace=env.namespace)["items"]
+def stop(control: Control) -> Mapping[str, object]:
+    control.check_lease()
+    items = control.cluster.get("hpa", namespace=control.namespace)["items"]
     for item in items:
         require(item["metadata"].get("labels", {}).get("course.retail/managed-by") == "environment",
                 "Unowned HPA")
-        env.cluster.delete("hpa", item["metadata"]["name"], namespace=env.namespace)
-    require(not env.cluster.get("hpa", namespace=env.namespace)["items"], "HPA deletion not confirmed")
+        control.check_lease()
+        control.cluster.delete("hpa", item["metadata"]["name"], namespace=control.namespace)
+    require(not control.cluster.get("hpa", namespace=control.namespace)["items"], "HPA deletion not confirmed")
     return {"mode": "fixed", "deleted": [item["metadata"]["name"] for item in items]}
 
 
-def status(env: DeployContext) -> Mapping[str, object]:
-    items = env.cluster.get("hpa", namespace=env.namespace)["items"]
-    return {"mode": "hpa", "params": _params(env), "hpas": [{
+def status(control: Control) -> Mapping[str, object]:
+    items = control.cluster.get("hpa", namespace=control.namespace)["items"]
+    return {"mode": "hpa", "params": _params(control), "hpas": [{
         "name": item["metadata"]["name"],
         "target": item["spec"]["scaleTargetRef"]["name"],
         "desired": item.get("status", {}).get("desiredReplicas"),

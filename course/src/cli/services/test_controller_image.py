@@ -9,7 +9,8 @@ from unittest.mock import MagicMock, patch
 from cli.services.settings import ProjectSettings
 from lib.config import load
 
-from . import SRC_ROOT, DeploymentError, controller_image
+from . import ServiceError as DeploymentError, controller_image
+from .settings import SRC_ROOT
 
 
 class ControllerImageTests(unittest.TestCase):
@@ -67,3 +68,22 @@ class ControllerImageTests(unittest.TestCase):
             self.assertEqual(env.kind_load.call_count, 2)
             with self.assertRaisesRegex(DeploymentError, "mismatch on worker"):
                 controller_image.prepare(env, config)
+
+    def test_lost_lease_blocks_build_and_import(self):
+        sha = "1" * 64
+        ref = self.inputs["repository"] + ":" + sha
+        tools = MagicMock(cluster_config={"docker": {"platform": "linux/amd64"}})
+        tools.resolve.return_value = self.lock
+        tools.check_lease.side_effect = DeploymentError("lease lost")
+        tools.docker_run.return_value = json.dumps([{"Os": "linux", "Architecture": "amd64",
+            "Config": {"Labels": {"course.retail/source": sha}}}])
+        with patch.object(controller_image, "build_inputs", return_value=(sha, {})), \
+             patch.object(controller_image, "archive_config_digests", return_value={ref: "digest"}), \
+             patch.object(controller_image.images, "_node_images_ready", return_value=False):
+            for present in (False, True):
+                with self.subTest(present=present), \
+                     patch.object(controller_image.images, "_present", return_value=present), \
+                     self.assertRaisesRegex(DeploymentError, "lease lost"):
+                    controller_image.prepare(tools, {"imageLock": "lock"})
+        self.assertNotIn("build", [call.args[0] for call in tools.docker_run.call_args_list])
+        tools.kind_load.assert_not_called()

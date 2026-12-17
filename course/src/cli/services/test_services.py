@@ -10,7 +10,7 @@ from lib.kubernetes import Cluster
 from cli.services import ServiceError
 from cli.services.settings import ProjectSettings
 from cli.services.state import read_control_mode, business_deployments
-from cli.commands.deploy.modes import live_mode
+from cli.services.state import status_mode
 
 
 class SettingsTest(unittest.TestCase):
@@ -78,10 +78,8 @@ class StateTest(unittest.TestCase):
 
     def test_deployment_failure_phase_is_preserved(self):
         for phase in ('restoring', 'restore-failed', 'switch-failed'):
-            env = Mock(namespace='ns', control_ns='control', controller='controller',
-                       targets=['catalog', 'carts'], cluster=self.cluster())
-            env.state.return_value = {'phase': phase}
-            self.assertEqual(live_mode(env), phase)
+            self.assertEqual(status_mode("fixed", {"phase": phase}), phase)
+            self.assertEqual(status_mode("hpa", {"phase": phase}), "hpa")
 
     def test_business_services_use_template_labels(self):
         cluster = self.cluster()
