@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock, patch
 
-from experiments import batch
+from experiments import batch, observation
 from experiments.__main__ import main
 from lib.storage import append_jsonl, read_json, write_json_atomic
 
@@ -17,6 +17,15 @@ from lib.storage import append_jsonl, read_json, write_json_atomic
 def window(start, end, valid=True):
     return {"start": f"2026-01-01T00:00:{start:02d}Z",
             "end": f"2026-01-01T00:00:{end:02d}Z", "valid": valid}
+
+
+class IntervalTest(unittest.TestCase):
+    def test_naive_boundary_cannot_count_as_utc_coverage(self):
+        for key in ("start", "end"):
+            bounds = window(0, 5)
+            bounds[key] = bounds[key].removesuffix("Z")
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "UTC"):
+                observation.interval({"window": bounds})
 
 
 class ObservationTest(unittest.TestCase):
@@ -49,8 +58,10 @@ class ObservationTest(unittest.TestCase):
                 continue
             if self.mode == "partial-baseline" and name != "catalog":
                 continue
-            valid = not first and not (self.mode == "invalid" and name == "carts")
+            valid = not first and not (self.mode in ("invalid", "partial") and name == "carts")
             row = {"record": "cluster", "window": window(start, end, valid)}
+            if self.mode == "partial" and name == "carts" and not first:
+                row["window"]["partial"] = True
             if name == "budget":
                 row["kind"] = "budget"
             else:
@@ -202,6 +213,9 @@ class ObservationTest(unittest.TestCase):
 
     def test_invalid_target_cannot_cover_load(self):
         self.failure("invalid", "capture_incomplete")
+
+    def test_formal_run_rejects_partial_target_even_with_pod_uid(self):
+        self.failure("partial", "capture_incomplete")
 
     def test_samples_before_load_only(self):
         self.failure("stale", "capture_incomplete")

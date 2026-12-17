@@ -93,7 +93,7 @@
 | Metrics Server | `lab/metrics.json` + `lab/metrics-server.yaml` |
 | 证据目录 | `local.json` |
 
-`resources.yaml` 与 `lifecycle.yaml` 是预留槽位：首次需要时创建，不提交空 patch 文件（Kustomize 对空 patch 会报错）。扩容目标名单只改 `control/targets.json`，同时同步 `control/fixed/params.json` 的 `replicas` 键（固定模式要求两者集合一致）；业务服务集合由 manifests 自动派生。
+`resources.yaml` 与 `lifecycle.yaml` 是预留槽位：首次需要时创建，不提交空 patch 文件（Kustomize 对空 patch 会报错）。`lifecycle.yaml` 已由 T04 首次使用（只给连续性目标 carts 加 preStop 延迟，避免缩容时端点摘除与进程退出之间的空窗导致连接挂起；基线/修正对照与理由见 `course/docs/experiments/20261215-continuity-baseline/`）。扩容目标名单只改 `control/targets.json`，同时同步 `control/fixed/params.json` 的 `replicas` 键（固定模式要求两者集合一致）；业务服务集合由 manifests 自动派生。
 
 ## 5. 跨域边
 

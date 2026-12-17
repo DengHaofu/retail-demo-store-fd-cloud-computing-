@@ -10,13 +10,11 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.storage import iter_jsonl, read_json, write_json_atomic
+from lib.storage import read_json, write_json_atomic
 
-#: 五类结果计数，与 T02 字段字典一致。
-RESULT_KINDS: tuple[str, ...] = ("success", "http4xx", "http5xx", "timeout", "connectError")
+from experiments.records import RESULT_KINDS, load_window, parse_ts, read_rows
 
 #: 导出到 figures/ 的最终图表文件名。
 FIGURES: tuple[str, ...] = ("load-windows.csv", "cluster-services.csv")
@@ -31,13 +29,13 @@ def analyze(records_dir: Path) -> Mapping[str, object]:
     推断。
     """
     root = Path(records_dir)
-    load_rows = [row for row in iter_jsonl(root / "load.jsonl") if row.get("record") == "load"]
-    cluster_rows = [row for row in iter_jsonl(root / "cluster.jsonl") if row.get("record") == "cluster"]
-    event_rows = [row for row in iter_jsonl(root / "events.jsonl") if row.get("record") == "events"]
+    load_rows = read_rows(root, "load.jsonl", "load")
+    cluster_rows = read_rows(root, "cluster.jsonl", "cluster")
+    event_rows = read_rows(root, "events.jsonl", "events")
     if not load_rows:
         raise ValueError(f"No load records in {root}")
 
-    load_windows = [_load_window(row) for row in load_rows]
+    load_windows = [load_window(row) for row in load_rows]
     cluster_windows = _cluster_windows(cluster_rows)
     aligned = _align(load_windows, cluster_windows)
     return {
@@ -97,27 +95,6 @@ def summarize(
 
 
 # ---------------------------------------------------------------- load
-
-
-def _load_window(row: Mapping[str, object]) -> dict[str, object]:
-    """把一条 load 记录压成窗口摘要；无效窗口保留原因。"""
-    window = row.get("window") or {}
-    results = row.get("results") or {}
-    return {
-        "windowIndex": row.get("windowIndex"),
-        "phase": row.get("phase"),
-        "start": window.get("start"),
-        "end": window.get("end"),
-        "seconds": window.get("seconds"),
-        "valid": bool(window.get("valid")),
-        "reason": window.get("reason"),
-        "targetArrivals": row.get("targetArrivals"),
-        "issued": row.get("issued"),
-        "completed": row.get("completed"),
-        "unissued": row.get("unissued"),
-        "ordersCreated": row.get("ordersCreated"),
-        "results": {kind: results.get(kind) for kind in RESULT_KINDS},
-    }
 
 
 def _load_totals(windows: Sequence[Mapping[str, object]]) -> dict[str, object]:
@@ -253,7 +230,7 @@ def _align(
     """
     aligned: list[dict[str, object]] = []
     for item in load_windows:
-        start, end = _parse_ts(item["start"]), _parse_ts(item["end"])
+        start, end = parse_ts(item["start"]), parse_ts(item["end"])
         if start is None or end is None:
             aligned.append({
                 "windowIndex": item["windowIndex"],
@@ -270,8 +247,8 @@ def _align(
         matched = 0
         valid_matched = 0
         for window in cluster_windows:
-            other_start = _parse_ts(window["start"])
-            other_end = _parse_ts(window["end"])
+            other_start = parse_ts(window["start"])
+            other_end = parse_ts(window["end"])
             if other_start is None or other_end is None:
                 continue
             overlap = (min(end, other_end) - max(start, other_start)).total_seconds()
@@ -352,20 +329,6 @@ def _write_service_csv(analysis: Mapping[str, object], path: Path) -> Path:
 
 
 # ---------------------------------------------------------------- 小工具
-
-
-def _parse_ts(value: object) -> datetime | None:
-    """解析 ISO 8601 时间戳；``Z`` 后缀按 UTC 处理。"""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _count_by(rows: Sequence[Mapping[str, object]], key: str) -> dict[str, int]:

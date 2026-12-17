@@ -1,8 +1,9 @@
-"""批量评测的矩阵、调用与重跑接口。
+"""批量评测的调用与编排：子进程调 CLI、串行重试、观测协作与采集校验。
 
 只用 subprocess 调 ``python -m cli ...``，读 JSON 不解析日志；不 import
 cli/autoscaler；不访问集群、不改副本。每条实验是一次子进程，参数、退出码与
-证据路径都从 CLI 的 stdout JSON 读取，不猜文件位置。
+证据路径都从 CLI 的 stdout JSON 读取，不猜文件位置。矩阵结构与校验在
+``experiments.matrix``，归档布局在 ``experiments.archive``。
 
 子进程由本层持有，不依赖 PID 文件；``stop_event`` 触发时终止当前子进程并停止
 后续实验，已产生的记录保留。
@@ -19,112 +20,28 @@ cli/autoscaler；不访问集群、不改副本。每条实验是一次子进程
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from threading import Event
 
-from experiments import observation
+from experiments import archive, observation
+from experiments.matrix import MatrixError
 
 #: CLI 契约退出码（见 ``cli/output.py``）：0 成功、1 运行失败、2 用法错误。
 EXIT_OK = 0
 EXIT_USAGE = 2
-
-#: 矩阵必填字段；``mode`` 属于每条 run，不在顶层。
-MATRIX_FIELDS: tuple[str, ...] = ("experimentId", "runs")
 
 #: 首轮完整采样的等待上限。
 OBSERVE_WARMUP_SECONDS = 20.0
 
 #: 观测收尾等待上限，避免压测结束后长时间挂着。
 OBSERVE_DRAIN_SECONDS = 30.0
-
-
-class MatrixError(ValueError):
-    """矩阵文件缺失、结构非法或与 manifest 字段对不上。"""
-
-
-def load_matrix(path: Path) -> Mapping[str, object]:
-    """读取并校验实验矩阵 JSON（只读文件，不调用子进程）。
-
-    矩阵结构::
-
-        {
-          "experimentId": "E01",
-          "conditions": {          # 三组共用，用于声明预期条件
-            "version": "v1.6.3",
-            "imageDigest": "sha256:...",
-            "loadParams": {...},
-            "nodeBudget": {...},
-            "loadLocation": "pod/checkout-xxx"
-          },
-          "runs": [
-            {"label": "B0", "mode": "fixed", "paramsSha256": "...",
-             "manifestSha256": "...", "plan": "plans/b0.json",
-             "restore": true},
-            ...
-          ]
-        }
-
-    ``conditions`` 只是**声明**，实际值从每次部署的 stdout 读取并与它核对；
-    对不上就报告漂移，不用声明值覆盖实际值。
-    """
-    target = Path(path)
-    try:
-        text = target.read_text(encoding="utf-8")
-    except FileNotFoundError as error:
-        raise MatrixError(f"Missing matrix file: {target}") from error
-    except OSError as error:
-        raise MatrixError(f"Cannot read matrix file: {target}: {error}") from error
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise MatrixError(f"Invalid JSON in {target}: {error}") from error
-    if not isinstance(data, dict):
-        raise MatrixError(f"Matrix must be a JSON object: {target}")
-    missing = [field for field in MATRIX_FIELDS if field not in data]
-    if missing:
-        raise MatrixError(f"{target}: missing fields: {', '.join(missing)}")
-    for field in ("experimentId",):
-        value = data[field]
-        if not isinstance(value, str) or not value.strip():
-            raise MatrixError(f"{field}: expected a non-empty string, got {value!r}")
-    conditions = data.get("conditions")
-    if not isinstance(conditions, Mapping):
-        raise MatrixError("conditions: expected a JSON object")
-    runs = data["runs"]
-    if not isinstance(runs, list) or not runs:
-        raise MatrixError("runs: expected a non-empty list")
-    labels: list[str] = []
-    for index, run in enumerate(runs):
-        where = f"runs[{index}]"
-        if not isinstance(run, Mapping):
-            raise MatrixError(f"{where}: expected a JSON object")
-        for field in ("label", "mode"):
-            value = run.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise MatrixError(f"{where}.{field}: expected a non-empty string")
-        label = str(run["label"])
-        if label in labels:
-            raise MatrixError(f"{where}.label: duplicate label {label!r}")
-        labels.append(label)
-        for field in ("paramsSha256", "manifestSha256"):
-            value = run.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise MatrixError(f"{where}.{field}: expected a non-empty string")
-        # 正式实验必须有压测计划，否则无法判断采集是否完整。
-        plan = run.get("plan")
-        if not isinstance(plan, str) or not plan.strip():
-            raise MatrixError(f"{where}.plan: formal runs require a load plan")
-        restore = run.get("restore", False)
-        if not isinstance(restore, bool):
-            raise MatrixError(f"{where}.restore: expected a boolean")
-    return data
 
 
 class ObservationError(RuntimeError):
@@ -280,7 +197,7 @@ def _run_with_retries(
         if stop_event.is_set():
             return {"label": label, "ok": False, "attempts": attempts,
                     "error": {"code": "cancelled", "message": "stop requested"}}
-        attempt_dir = _attempt_dir(output_dir, label, attempt)
+        attempt_dir = archive.attempt_dir(output_dir, label, attempt) if output_dir else None
         outcome = _run_once(run, stop_event=stop_event, cwd=cwd,
                             timeout=timeout, attempt_dir=attempt_dir)
         attempts.append(outcome)
@@ -332,13 +249,15 @@ def _run_once(
     deployed = dict(deploy.get("stdout") or {})
 
     # 3. 启动和回收观测，保留部署身份与各步骤的诊断信息。
-    outcome = _capture(str(run["plan"]), records_dir, steps, cwd=cwd, timeout=timeout,
-                       stop_event=stop_event)
+    outcome = capture(str(run["plan"]), records_dir, steps, cwd=cwd, timeout=timeout,
+                      stop_event=stop_event)
     return {"steps": steps, "recordsDir": str(records_dir), "deployed": deployed, **outcome}
 
 
-def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | None,
-             timeout: float, stop_event: Event) -> dict[str, object]:
+def capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | None,
+            timeout: float, stop_event: Event, warmup: float | None = None,
+            during_load: Callable[[Future], None] | None = None,
+            transition_service: str | None = None) -> dict[str, object]:
     """在同一个 try/finally 中管理基线、压测和尾窗，任何阶段退出都回收观测。"""
     result: dict[str, object] = {}
     records_dir.mkdir(parents=True, exist_ok=True)
@@ -353,13 +272,34 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
                                                      "message": str(error)}}
         try:
             steps.append({"step": "observe", "argv": command[4:], "started": True})
-            targets = _wait_baseline(records_dir, observer, stop_event)
-            load = invoke_cli(("load", "run", "--plan", plan, "--records-dir", str(records_dir)),
-                              timeout=timeout, cwd=cwd, stop_event=stop_event, observer=observer)
+            targets = _wait_baseline(records_dir, observer, stop_event, warmup)
+            if transition_service is not None and transition_service not in targets:
+                raise ObservationError("observe_baseline_failed",
+                                       f"{transition_service} is not an observed target")
+
+            def run_load() -> Mapping[str, object]:
+                return invoke_cli(("load", "run", "--plan", plan, "--records-dir", str(records_dir)),
+                                  timeout=timeout, cwd=cwd, stop_event=stop_event, observer=observer)
+
+            if during_load is None:
+                load = run_load()
+            else:
+                # 主线程按时触发，工作线程持续监视 load 和 observe。异常先取消再等回收。
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(run_load)
+                    try:
+                        during_load(pending)
+                        load = pending.result()
+                    except BaseException:
+                        stop_event.set()
+                        raise
             steps.append({"step": "load", **load})
             if not load.get("ok"):
                 return {**result, "ok": False, "error": _with_step(load.get("error"), "load")}
             summary = (load.get("stdout") or {}).get("summary") or {}
+            if (not isinstance(summary, Mapping)
+                    or not isinstance(summary.get("verification"), Mapping)):
+                raise ObservationError("capture_incomplete", "missing load summary or verification")
             result["capture"] = _capture_facts(summary)
             problem = _check_capture(summary)
             if problem:
@@ -372,7 +312,7 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
             return {**result, "ok": False, "error": {"code": "capture_incomplete",
                                                      "message": str(error)}}
         finally:
-            stopped = _stop_observe(observer)
+            stopped = stop_observe(observer)
             diagnostics.seek(0)
             stopped["stderrTail"] = diagnostics.read().decode("utf-8", "replace").splitlines()[-10:]
             steps.append({"step": "observe-stop", **stopped})
@@ -384,7 +324,14 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
         return {**result, "ok": False, "error": {"code": "observe_failed",
                                                  "message": stopped["message"]}}
     try:
-        problem = observation.check_coverage(observation.samples(records_dir), targets, windows)
+        ticks = observation.samples(records_dir)
+        problem = observation.check_coverage(ticks, targets, windows)
+        if during_load is not None:
+            result.update(targets=sorted(targets), load=summary, coverage=problem,
+                          observe={"ok": stopped["ok"], "exitCode": stopped["exitCode"]})
+            if problem and transition_service:
+                problem = observation.check_coverage(ticks, targets, windows,
+                                                     partial_service=transition_service)
     except (OSError, ValueError) as error:
         problem = str(error)
     if problem:
@@ -392,8 +339,9 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
     return {**result, "ok": True, "plan": plan}
 
 
-def _wait_baseline(records: Path, process: subprocess.Popen, stop: Event) -> set[str]:
-    deadline = time.monotonic() + OBSERVE_WARMUP_SECONDS
+def _wait_baseline(records: Path, process: subprocess.Popen, stop: Event,
+                   warmup: float | None) -> set[str]:
+    deadline = time.monotonic() + (OBSERVE_WARMUP_SECONDS if warmup is None else warmup)
     while time.monotonic() < deadline:
         _check_observer(process, stop)
         try:
@@ -438,13 +386,6 @@ def _records_dir(run: Mapping[str, object], attempt_dir: Path | None) -> Path | 
     return attempt_dir / "records"
 
 
-def _attempt_dir(output_dir: Path | None, label: str, attempt: int) -> Path | None:
-    """每次尝试独立目录，避免重试把上一次的窗口追加进来。"""
-    if output_dir is None:
-        return None
-    return Path(output_dir) / label / f"attempt-{attempt}"
-
-
 def _with_step(error: object, step: str) -> dict[str, object]:
     """在 CLI 错误上标注是哪一步失败，便于定位。"""
     payload = dict(error) if isinstance(error, Mapping) else {
@@ -475,24 +416,29 @@ def _check_capture(summary: Mapping[str, object]) -> str | None:
     if not summary:
         return "load returned no summary"
     verification = summary.get("verification") or {}
-    if summary.get("stoppedEarly"):
+    if summary.get("stoppedEarly") is True:
         return "load stopped early"
+    if summary.get("stoppedEarly") is not False:
+        return "load summary lacks a valid stoppedEarly flag"
     planned = summary.get("windowsPlanned")
     written = summary.get("windowsWritten")
-    if planned is None or written is None:
-        return "load summary lacks window counts"
+    if any(type(count) is not int or count <= 0 for count in (planned, written)):
+        return "load summary lacks positive window counts"
     if written != planned:
         return f"windows written {written} != planned {planned}"
-    if verification.get("consistent") is False:
-        problems = verification.get("problems") or []
+    if verification.get("consistent") is not True:
+        problems = verification.get("problems")
+        if not isinstance(problems, list) or not problems:
+            return "load verification inconsistent or incomplete"
         return "load verification inconsistent: " + "; ".join(map(str, problems[:3]))
-    if not verification.get("validWindows"):
-        return "no valid load window captured"
+    valid = verification.get("validWindows")
+    if type(valid) is not int or valid != written:
+        return f"valid load windows {valid} != written {written}"
     return None
 
 
-def _stop_observe(process: subprocess.Popen) -> dict[str, object]:
-    """主动 terminate 在 Windows 可能返回非零码。主动停止之前的任何退出均异常。"""
+def stop_observe(process: subprocess.Popen) -> dict[str, object]:
+    """主动停止观测进程并回收；主动停止前的任何退出均视为异常。"""
     code = process.poll()
     if code is not None:
         return {"ok": False, "exitCode": code, "message": f"observe exited before stop (exit {code})"}
@@ -515,45 +461,3 @@ def _parse_single_json(text: str) -> Mapping[str, object] | None:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, Mapping) else None
-
-
-def collect_archive(
-    attempt_dir: Path | None,
-    records_dir: Path | None,
-) -> list[str]:
-    """把该次尝试的记录收进归档目录，返回相对清单。
-
-    矩阵可能把 ``recordsDir`` 指到归档目录之外；归档时把 records 与相邻的
-    ``raw/`` 复制进 ``attempt-N/``，保证 manifest 里的文件能从归档打开。
-    """
-    if attempt_dir is None or records_dir is None:
-        return []
-    target = Path(attempt_dir)
-    source = Path(records_dir)
-    if not source.is_dir():
-        return []
-    # 已经在归档目录内：不需要搬运。
-    try:
-        source.resolve().relative_to(target.resolve())
-        return _list_files(target)
-    except ValueError:
-        pass
-    destination = target / "records"
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(source, destination)
-    raw_source = source.parent / "raw"
-    if raw_source.is_dir():
-        raw_destination = target / "raw"
-        if raw_destination.exists():
-            shutil.rmtree(raw_destination)
-        shutil.copytree(raw_source, raw_destination)
-    return _list_files(target)
-
-
-def _list_files(root: Path) -> list[str]:
-    """列出目录下所有文件的相对路径；目录不存在返回空表。"""
-    if not Path(root).is_dir():
-        return []
-    return sorted(str(path.relative_to(root)) for path in Path(root).rglob("*")
-                  if path.is_file())

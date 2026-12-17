@@ -3,7 +3,7 @@
 Pure capacity decision. No network, no files, no system clock: `now` is passed
 in explicitly, so the same inputs and parameters always give the same output.
 
-Decision pipeline for one cycle (see explanation.md):
+Decision pipeline for one cycle (see course/docs/modules/autoscaler.md):
 
 1. demand     per service: QPS / CPU signals -> raw replica need -> candidate
 2. stabilize  per service: scale-down stabilization window (HPA-like)  -> want
