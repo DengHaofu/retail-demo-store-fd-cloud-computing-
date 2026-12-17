@@ -7,9 +7,36 @@ import unittest
 from pathlib import Path
 
 from experiments.__main__ import main
+from lib.storage import append_jsonl, read_json
 
 
 class EntryPointTest(unittest.TestCase):
+    def test_continuity_reports_invalid_trigger_window_in_json_and_stdout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            append_jsonl(root / "events.jsonl", {
+                "record": "events", "category": "scaling", "source": "scale",
+                "service": "carts", "at": "2026-01-01T00:00:10Z", "from": 2, "to": 1,
+            })
+            append_jsonl(root / "load.jsonl", {
+                "record": "load", "windowIndex": 5,
+                "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:15Z",
+                           "valid": False, "reason": "executor timed out"},
+            })
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = main(["continuity-analyze", "--records-dir", str(root),
+                             "--output-dir", str(root / "out")])
+            self.assertEqual(code, 0)
+            payload = json.loads(stdout.getvalue())
+            result = read_json(root / "out" / "continuity.json")
+        self.assertEqual(payload["service"], "carts")
+        self.assertEqual(payload["transitions"], result["transitions"])
+        window = result["transitions"][0]["window"]
+        self.assertFalse(window["valid"])
+        self.assertEqual(window["reason"], "executor timed out")
+        self.assertIsNone(window["results"]["timeout"])
+
     def test_without_arguments_exits_with_usage_error(self):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
