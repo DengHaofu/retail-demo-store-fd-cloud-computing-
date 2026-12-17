@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .. import Environment, require
+from .. import DeployContext, require
 from . import assert_only_owner, metrics_available
 
 
-def _params(env: Environment) -> Mapping[str, object]:
+def _params(env: DeployContext) -> Mapping[str, object]:
     params = env.params("hpa")
     for key in ("minReplicas", "maxReplicas", "cpuUtilization",
                 "scaleUpPeriodSeconds", "scaleDownWindowSeconds", "scaleDownPeriodSeconds"):
@@ -19,7 +19,7 @@ def _params(env: Environment) -> Mapping[str, object]:
     return params
 
 
-def objects(env: Environment) -> list[dict]:
+def objects(env: DeployContext) -> list[dict]:
     params = _params(env)
     return [{
         "apiVersion": "autoscaling/v2",
@@ -48,14 +48,14 @@ def objects(env: Environment) -> list[dict]:
     } for name in env.targets]
 
 
-def check(env: Environment) -> Mapping[str, object]:
+def check(env: DeployContext) -> Mapping[str, object]:
     """HPA 需要可用的 Metrics API；不通过时保留当前模式。"""
     params = _params(env)
     require(metrics_available(env), "Metrics unavailable; preserving current mode")
     return {"passed": True, "mode": "hpa", "params": params}
 
 
-def start(env: Environment) -> Mapping[str, object]:
+def start(env: DeployContext) -> Mapping[str, object]:
     env.check_lease()
     check(env)
     fixed = env.params("fixed")["replicas"]
@@ -74,7 +74,7 @@ def start(env: Environment) -> Mapping[str, object]:
     return assert_only_owner(env, "hpa")
 
 
-def stop(env: Environment) -> Mapping[str, object]:
+def stop(env: DeployContext) -> Mapping[str, object]:
     env.check_lease()
     items = env.cluster.get("hpa", namespace=env.namespace)["items"]
     for item in items:
@@ -85,7 +85,7 @@ def stop(env: Environment) -> Mapping[str, object]:
     return {"mode": "fixed", "deleted": [item["metadata"]["name"] for item in items]}
 
 
-def status(env: Environment) -> Mapping[str, object]:
+def status(env: DeployContext) -> Mapping[str, object]:
     items = env.cluster.get("hpa", namespace=env.namespace)["items"]
     return {"mode": "hpa", "params": _params(env), "hpas": [{
         "name": item["metadata"]["name"],

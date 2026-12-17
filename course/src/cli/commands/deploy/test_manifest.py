@@ -1,9 +1,18 @@
 """部署上下文与清单摘要的离线测试；不访问集群。"""
 import copy
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from cli.commands.deploy import DeploymentError, _normalize_manifest, manifest_sha256, mode_name, MODE_ALIASES
+from cli.commands.deploy import (DeployContext, DeploymentError, MODE_ALIASES,
+                                 manifest_sha256, mode_name, status)
 from cli.commands.deploy.manifest import Catalog
+from cli.services.manifests import _normalize_manifest
+from cli.services.settings import ProjectSettings
+from lib.config import ConfigError
+from lib.kubernetes import Cluster
 
 
 def workload(kind: str, name: str, component: str, *, replicas: int = 1,
@@ -72,6 +81,65 @@ def deployment(pre_stop: str = "sleep 5") -> dict:
         },
         "status": {"replicas": 1},
     }
+
+
+class DeployContextTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("cli.commands.deploy.REPO_ROOT", self.root))
+        settings = ProjectSettings()
+        settings.local = {"evidenceDir": str(self.root / "runs")}
+        settings.cluster_config["workspace"]["stateDir"] = str(self.root)
+        settings.kubeconfig_path.parent.mkdir()
+        settings.kubeconfig_path.touch()
+        settings.retail["overlay"] = str(self.root)  # 无轻量 namespace，部署必须从渲染结果派生。
+        self.settings = settings
+        self.projects = self.enterContext(patch("cli.services.runtime.ProjectSettings", return_value=settings))
+        self.clients = self.enterContext(patch("cli.services.runtime.Cluster", wraps=Cluster))
+        self.run_tool = self.enterContext(patch("subprocess.run"))
+
+    def test_incomplete_deployment_config_fails_before_client_or_evidence(self):
+        del self.settings.control_plane["leaseName"]
+        with self.assertRaisesRegex(ConfigError, "leaseName"):
+            DeployContext("deploy")
+        self.clients.assert_not_called()
+        self.run_tool.assert_not_called()
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_context_reuses_session_and_traces_one_render(self):
+        self.run_tool.return_value = Mock(returncode=0, stderr="", stdout=json.dumps({
+            "kind": "List", "items": catalog_items()}))
+        env = DeployContext("deploy", self.settings.config_path)
+        self.assertIs(env.settings, env.session.settings)
+        self.assertIs(env.cluster, env.session.cluster)
+        self.assertEqual(env.namespace, "retail-dev")
+        self.assertEqual(env.business_services, ["catalog"])
+        self.projects.assert_called_once_with(self.settings.config_path)
+        self.clients.assert_called_once()
+        self.assertEqual(self.run_tool.call_count, 2)  # kustomize + 客户端 dry-run
+        self.assertEqual(len(list(env.evidence.glob("*-kubectl.log"))), 2)
+
+    def test_invalid_render_is_reported_with_evidence(self):
+        self.run_tool.return_value = Mock(returncode=0, stderr="", stdout='{"kind":"List","items":[]}')
+        with self.assertRaisesRegex(DeploymentError, "empty manifest") as caught:
+            status.run()
+        result = self.root / caught.exception.evidence / "result.json"
+        failure = json.loads(result.read_text(encoding="utf-8"))
+        self.assertFalse(failure["passed"])
+        self.assertEqual(failure["error"], str(caught.exception))
+
+    def test_mutation_acquires_lease_and_saves_state_through_session(self):
+        env = DeployContext("deploy")
+        with (patch("cli.commands.deploy.guard.OperationLock") as lock,
+              patch.object(env.session.cluster, "get_optional", return_value=None),
+              patch.object(env.session.cluster, "apply") as apply):
+            with env.mutation():
+                lock.return_value.acquire.assert_called_once()
+                state = env.state("switching", mode="hpa")
+            lock.return_value.release.assert_called_once()
+        obj, = apply.call_args.args[0]
+        self.assertEqual(json.loads(obj["data"]["state"]), state)
+        self.assertEqual(state["phase"], "switching")
 
 
 class ManifestHashTest(unittest.TestCase):

@@ -7,7 +7,7 @@ from typing import Protocol
 from lib.kubernetes import quantity
 from cli.services.state import read_control_mode
 
-from .. import Environment, OWNER, require
+from .. import DeployContext, OWNER, require
 
 CHECKS = ("fixed", "hpa", "autoscaler")
 
@@ -15,10 +15,10 @@ CHECKS = ("fixed", "hpa", "autoscaler")
 class Mode(Protocol):
     """部署模式接口；deploy 只经 check / start / stop / status 驱动模式。"""
 
-    def check(self, env: Environment) -> Mapping[str, object]: ...
-    def start(self, env: Environment) -> Mapping[str, object]: ...
-    def stop(self, env: Environment) -> Mapping[str, object]: ...
-    def status(self, env: Environment) -> Mapping[str, object]: ...
+    def check(self, env: DeployContext) -> Mapping[str, object]: ...
+    def start(self, env: DeployContext) -> Mapping[str, object]: ...
+    def stop(self, env: DeployContext) -> Mapping[str, object]: ...
+    def status(self, env: DeployContext) -> Mapping[str, object]: ...
 
 
 def moderegistry():
@@ -27,7 +27,7 @@ def moderegistry():
     return {"fixed": fixed, "hpa": hpa, "autoscaler": autoscaler}
 
 
-def live_mode(env: Environment) -> str:
+def live_mode(env: DeployContext) -> str:
     """以实际 HPA / 控制器 Deployment / Pod 判断当前控制方，不信任状态记录。"""
     actual = read_control_mode(env.cluster, env.namespace, env.control_ns, env.controller, env.targets)
     if actual != "fixed":
@@ -38,7 +38,7 @@ def live_mode(env: Environment) -> str:
     return "fixed"
 
 
-def metrics_available(env: Environment) -> bool:
+def metrics_available(env: DeployContext) -> bool:
     """Metrics API 可用且两个目标服务当前 Pod 都有指标。"""
     service = env.cluster.apiservice("v1beta1.metrics.k8s.io")
     if not service or not any(condition["type"] == "Available" and condition["status"] == "True"
@@ -51,7 +51,7 @@ def metrics_available(env: Environment) -> bool:
                if not pod["metadata"].get("deletionTimestamp"))
 
 
-def stop_controllers(env: Environment) -> dict:
+def stop_controllers(env: DeployContext) -> dict:
     """停止当前所有副本控制方并确认；失败时不启动新模式。"""
     env.check_lease()
     hpas = env.cluster.get("hpa", namespace=env.namespace)["items"]
@@ -67,7 +67,7 @@ def stop_controllers(env: Environment) -> dict:
             "controllerStopped": stopped["controllerStopped"]}
 
 
-def assert_only_owner(env: Environment, mode: str) -> dict:
+def assert_only_owner(env: DeployContext, mode: str) -> dict:
     """断言目标模式是唯一控制方，返回现场快照。"""
     actual = live_mode(env)
     require(actual == mode, f"Requested controller ownership not established: {actual}")
@@ -92,7 +92,7 @@ def assert_only_owner(env: Environment, mode: str) -> dict:
     }
 
 
-def reservation_replicas(env: Environment, mode: str) -> int:
+def reservation_replicas(env: DeployContext, mode: str) -> int:
     value = env.params(mode).get("reservationReplicas")
     require(isinstance(value, int) and not isinstance(value, bool) and value >= 0,
             f"{mode}: reservationReplicas must be a non-negative integer")
@@ -100,7 +100,7 @@ def reservation_replicas(env: Environment, mode: str) -> int:
     return value
 
 
-def set_reservation(env: Environment, mode: str) -> None:
+def set_reservation(env: DeployContext, mode: str) -> None:
     """Called only after the previous controller has completely exited."""
     env.check_lease()
     count = reservation_replicas(env, mode)
@@ -119,7 +119,7 @@ def set_reservation(env: Environment, mode: str) -> None:
     env.cluster.wait_for("control quota accounting", released)
 
 
-def control_usage(env: Environment) -> dict:
+def control_usage(env: DeployContext) -> dict:
     """记录控制组件实际用量；缺失不是零用量。"""
     samples, errors = [], []
     for namespace in (env.control_ns, "kube-system"):

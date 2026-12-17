@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from . import OWNER, Environment, command_run, require, utc
+from . import OWNER, DeployContext, command_run, require, utc
 from . import probes, status
 from .modes import set_reservation, stop_controllers
 
 
-def restore_data(env: Environment) -> dict:
+def restore_data(env: DeployContext) -> dict:
     """执行恢复；调用方必须已持有 Lease。失败保留 restore-failed 阶段。"""
     env.check_lease()
     probes.dynamodb_table_name(env)
@@ -114,6 +114,6 @@ def run() -> dict:
     return command_run("restore", lambda env: _run(env))
 
 
-def _run(env: Environment) -> dict:
+def _run(env: DeployContext) -> dict:
     with env.mutation():
         return restore_data(env)

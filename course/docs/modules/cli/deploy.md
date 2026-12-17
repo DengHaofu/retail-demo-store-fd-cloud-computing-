@@ -64,6 +64,7 @@ python -B -m cli status --check --checks autoscaler
 
 ```text
 deploy/
+├─ __init__.py      DeployContext 复用本次命令的 Session，管理证据、锁和状态
 ├─ deploy.py        安装或切换模式（deploy fixed/hpa/autoscaler）
 ├─ controller_image.py  B2 源码摘要、镜像构建、导入与校验
 ├─ manifest.py      清单渲染与对象目录（Kustomize → 派生集合/卷/镜像）

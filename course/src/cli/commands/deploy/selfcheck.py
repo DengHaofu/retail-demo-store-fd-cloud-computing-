@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from lib.kubernetes import quantity
 
-from . import COURSE_ROOT, SRC_ROOT, DeploymentError, Environment, require, utc
+from . import COURSE_ROOT, SRC_ROOT, DeploymentError, DeployContext, require, utc
 from . import deploy, probes, restore as restore_module, scale, status
 from .modes import live_mode, metrics_available
 
@@ -23,11 +23,11 @@ DEFAULT_CHECKS = CHECKS
 OPTIONAL_CHECKS = ("restart-desktop", "autoscaler")
 
 
-def _data_empty(env: Environment) -> bool:
+def _data_empty(env: DeployContext) -> bool:
     return probes.data_counts(env) == {"orders": 0, "cartItems": 0, "checkoutKeys": 0}
 
 
-def check_budget(env: Environment) -> dict:
+def check_budget(env: DeployContext) -> dict:
     report = status.budget_snapshot(env)
     namespace = env.namespace
     quota_name = "quota-reject-" + uuid4().hex[:8]
@@ -85,7 +85,7 @@ def check_budget(env: Environment) -> dict:
             "pendingPodUid": pending_pod["metadata"]["uid"], "pendingCpuRequestMilli": request}
 
 
-def check_ownership(env: Environment) -> dict:
+def check_ownership(env: DeployContext) -> dict:
     deploy.switch(env, "fixed")
     deploy.switch(env, "fixed")
     deploy.switch(env, "hpa")
@@ -123,7 +123,7 @@ def check_ownership(env: Environment) -> dict:
             "b2Dependency": missing}
 
 
-def check_shared(env: Environment) -> dict:
+def check_shared(env: DeployContext) -> dict:
     fixture = probes.seed(env)
     try:
         for name in ("catalog", "carts", "checkout"):
@@ -165,7 +165,7 @@ def check_shared(env: Environment) -> dict:
             env.cluster.wait_workload("deployment", name, namespace=env.namespace)
 
 
-def check_persistence(env: Environment) -> dict:
+def check_persistence(env: DeployContext) -> dict:
     fixture = probes.seed(env)
     shopping = probes.smoke(env)
     orders = probes.order_ids(env)
@@ -192,7 +192,7 @@ def check_persistence(env: Environment) -> dict:
             "fixtureCustomer": fixture["customer"]}
 
 
-def _load_process(env: Environment, url: str, seconds: int, concurrency: int, label: str):
+def _load_process(env: DeployContext, url: str, seconds: int, concurrency: int, label: str):
     script = (Path(__file__).with_name("selfcheck_load.js")).read_text(encoding="utf-8")
     path = env.evidence / (label + "-load.log")
     output = path.open("w", encoding="utf-8")
@@ -205,7 +205,7 @@ def _load_process(env: Environment, url: str, seconds: int, concurrency: int, la
     return process, output, path
 
 
-def _snapshot(env: Environment, service: str) -> dict:
+def _snapshot(env: DeployContext, service: str) -> dict:
     hpa = env.cluster.get_optional("hpa", service + "-cpu", env.namespace)
     obj = env.cluster.get("deployment", service, namespace=env.namespace)
     pods = env.cluster.workload_pods("deployment", service, namespace=env.namespace)
@@ -217,7 +217,7 @@ def _snapshot(env: Environment, service: str) -> dict:
             "hpa": hpa.get("status", {}) if hpa else None}
 
 
-def check_hpa(env: Environment, service: str) -> dict:
+def check_hpa(env: DeployContext, service: str) -> dict:
     require(metrics_available(env), "Metrics unavailable")
     fixture = probes.seed(env)
     url = ("http://catalog/catalog/products" if service == "catalog"
@@ -273,7 +273,7 @@ def check_hpa(env: Environment, service: str) -> dict:
         deploy.switch(env, "fixed")
 
 
-def check_restart(env: Environment) -> dict:
+def check_restart(env: DeployContext) -> dict:
     fingerprint = probes.catalog_fingerprint(env)
     counts = probes.data_counts(env)
     before = env.cluster.get("pvc", namespace=env.namespace)["items"]
@@ -310,7 +310,7 @@ def check_restart(env: Environment) -> dict:
             "scope": "Stop/start existing node containers; not a Windows or Docker Desktop reboot."}
 
 
-def check_restore(env: Environment) -> dict:
+def check_restore(env: DeployContext) -> dict:
     first = restore_module.restore_data(env)
     second = restore_module.restore_data(env)
     require(first["dataCounts"] == second["dataCounts"] == {"orders": 0, "cartItems": 0, "checkoutKeys": 0},
@@ -318,7 +318,7 @@ def check_restore(env: Environment) -> dict:
     return {"passed": True, "first": first, "second": second}
 
 
-def _wait_engine(env: Environment, timeout: float = 600) -> None:
+def _wait_engine(env: DeployContext, timeout: float = 600) -> None:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         try:
@@ -329,7 +329,7 @@ def _wait_engine(env: Environment, timeout: float = 600) -> None:
     raise AssertionError("Docker Desktop engine did not recover")
 
 
-def _nodes_ready(env: Environment) -> bool:
+def _nodes_ready(env: DeployContext) -> bool:
     """重启后先只要求节点 Ready；Allocatable 可能因 VM Capacity 漂移，需要先重校。"""
     try:
         nodes = env.cluster.nodes()
@@ -341,7 +341,7 @@ def _nodes_ready(env: Environment) -> bool:
                         for condition in node["status"]["conditions"]) for node in nodes))
 
 
-def _correct_budget(env: Environment) -> str:
+def _correct_budget(env: DeployContext) -> str:
     """Docker Desktop 重启可能改变 VM Capacity；按 kind skill 的 correct 命令重校预算。"""
     script = COURSE_ROOT / "skills/kind-cluster/scripts/kind_cluster.py"
     config = env.cluster_config_path
@@ -351,7 +351,7 @@ def _correct_budget(env: Environment) -> str:
     return output.strip().splitlines()[-1] if output.strip() else "correct completed"
 
 
-def check_restart_desktop(env: Environment) -> dict:
+def check_restart_desktop(env: DeployContext) -> dict:
     """宿主级破坏性检查：重启 Docker Desktop 后重校预算并核对容器、PVC、数据与指标恢复。"""
     require(live_mode(env) == "fixed", "restart-desktop requires a stable fixed mode")
     fixture = probes.seed(env)
@@ -389,7 +389,7 @@ def check_restart_desktop(env: Environment) -> dict:
                      "The documented kind-cluster correct step runs before Allocatable validation."}
 
 
-def _cluster_ready(env: Environment) -> bool:
+def _cluster_ready(env: DeployContext) -> bool:
     try:
         env.validate_cluster()
         return True
@@ -397,7 +397,7 @@ def _cluster_ready(env: Environment) -> bool:
         return False
 
 
-def check_autoscaler(env: Environment) -> dict:
+def check_autoscaler(env: DeployContext) -> dict:
     """Exercise a real controller without resetting any business data."""
     require(live_mode(env) == "fixed", "Autoscaler acceptance requires fixed mode")
     deploy.verify(env)
@@ -422,7 +422,7 @@ def check_autoscaler(env: Environment) -> dict:
             "scaleRejected": True, "reservationRestored": True}
 
 
-def _finalize(env: Environment) -> None:
+def _finalize(env: DeployContext) -> None:
     try:
         if live_mode(env) != "fixed":
             deploy.switch(env, "fixed")
@@ -433,7 +433,7 @@ def _finalize(env: Environment) -> None:
         raise
 
 
-def check(env: Environment, names: list[str] | None = None) -> dict:
+def check(env: DeployContext, names: list[str] | None = None) -> dict:
     selected = list(names or DEFAULT_CHECKS)
     require(all(name in CHECKS or name in OPTIONAL_CHECKS for name in selected),
             "Unknown acceptance check: " + ", ".join(name for name in selected

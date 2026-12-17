@@ -8,10 +8,10 @@ from lib.config import load, sha256_file
 from lib.kubernetes.images import capabilities, require_archive_support, pull
 from lib.storage import write_json_atomic
 
-from . import Environment, DeploymentError, require
+from . import DeployContext, DeploymentError, require
 
 
-def _inspect(env: Environment, ref: str) -> dict:
+def _inspect(env: DeployContext, ref: str) -> dict:
     try:
         output = env.docker_run("image", "inspect", ref)
     except DeploymentError as error:
@@ -19,7 +19,7 @@ def _inspect(env: Environment, ref: str) -> dict:
     return json.loads(output)[0]
 
 
-def _present(env: Environment, ref: str) -> bool:
+def _present(env: DeployContext, ref: str) -> bool:
     try:
         env.docker_run("image", "inspect", ref)
         return True
@@ -27,7 +27,7 @@ def _present(env: Environment, ref: str) -> bool:
         return False
 
 
-def _pull(env: Environment, ref: str) -> None:
+def _pull(env: DeployContext, ref: str) -> None:
     try:
         pull(env.docker_run, ref, env.cluster_config["docker"]["platform"],
              timeout=600, log=env.log)
@@ -50,7 +50,7 @@ def _source_parts(name: str, source: str, old: dict | None) -> tuple[str, str]:
     return repo, tag
 
 
-def prepare(env: Environment) -> dict:
+def prepare(env: DeployContext) -> dict:
     """校验/锁定渲染清单中的镜像，必要时拉取、打标签并导入工作节点。"""
     require(env.kind_binary.is_file(), f"kind binary missing: {env.kind_binary}")
     require(sha256_file(env.kind_binary) == env.cluster_config["kind"]["sha256"],
@@ -106,12 +106,12 @@ def prepare(env: Environment) -> dict:
     return env.save("images", value)  # type: ignore[return-value]
 
 
-def _node_cache(env: Environment, node: str) -> dict[str, dict]:
+def _node_cache(env: DeployContext, node: str) -> dict[str, dict]:
     rows = json.loads(env.docker_run("exec", node, "crictl", "images", "-o", "json"))["images"]
     return {tag.removeprefix("docker.io/"): row for row in rows for tag in row.get("repoTags") or []}
 
 
-def _node_images_ready(env: Environment, locked: list[dict]) -> bool:
+def _node_images_ready(env: DeployContext, locked: list[dict]) -> bool:
     """每台工作节点上的标签都必须指向单平台归档中的配置摘要。"""
     if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("configDigest") or "") for item in locked):
         return False
@@ -128,7 +128,7 @@ def _node_images_ready(env: Environment, locked: list[dict]) -> bool:
     return True
 
 
-def verify_running_images(env: Environment, locked: list[dict], workloads: list, pods: list) -> None:
+def verify_running_images(env: DeployContext, locked: list[dict], workloads: list, pods: list) -> None:
     """核对实际工作负载、Pod 标签与 CRI 返回的配置或导入摘要。"""
     expected = {item["name"]: item for item in locked}
     cache = {}
@@ -151,7 +151,7 @@ def verify_running_images(env: Environment, locked: list[dict], workloads: list,
                     f"Running image drift: {node}/{name}")
 
 
-def prepare_metrics(env: Environment) -> dict:
+def prepare_metrics(env: DeployContext) -> dict:
     """准备锁定版本的 Metrics Server 镜像并导入控制平面。"""
     metric = env.metrics_config
     path = env.resolve(metric["manifest"])

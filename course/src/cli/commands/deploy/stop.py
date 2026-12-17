@@ -1,12 +1,12 @@
 """停止商城：先停控制方，再把全部业务与后端副本缩到 0；保留数据与集群。"""
 from __future__ import annotations
 
-from . import Environment, command_run, require, utc
+from . import DeployContext, command_run, require, utc
 from . import status
 from .modes import reservation_replicas, set_reservation, stop_controllers
 
 
-def stop_workloads(env: Environment) -> dict:
+def stop_workloads(env: DeployContext) -> dict:
     env.check_lease()
     before = status.snapshot(env)
     stop_controllers(env)
@@ -71,6 +71,6 @@ def run() -> dict:
     return command_run("stop", lambda env: _run(env))
 
 
-def _run(env: Environment) -> dict:
+def _run(env: DeployContext) -> dict:
     with env.mutation():
         return stop_workloads(env)

@@ -55,7 +55,7 @@
 }
 ```
 
-- `index.json` 内的路径都相对 `course/deploy/` 解析，`cli.services.settings.ProjectSettings.resolve()` 是唯一解析入口，部署 Environment 委托调用。
+- `index.json` 内的路径都相对 `course/deploy/` 解析，`DeployContext` 通过本次会话的 `ProjectSettings.resolve()` 统一解析路径。
 - `lab/metrics.json` 的 `manifest`、`controller.manifest`、`controller.imageLock` 同样相对 `course/deploy/`。
 - `cluster.json` 内部的 `workspace`/`kind` 路径是 course 根相对，这是外部集群 skill 的约定，不在本目录改写。
 

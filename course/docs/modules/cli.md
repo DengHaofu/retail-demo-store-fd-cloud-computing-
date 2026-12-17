@@ -25,13 +25,14 @@ flowchart TB
 | 服务 | 职责 |
 | --- | --- |
 | `settings.py` | 项目配置的唯一解析入口，按需读取部署索引指向的配置 |
-| `runtime.py` | 组装集群客户端和只读 `Session`，供查询、观测和压测使用 |
+| `runtime.py` | 通过 `Session` 统一组装公共依赖，每次命令复用一份 `ProjectSettings` 和一个 `Cluster` |
 | `manifests.py` | 渲染清单、生成资源目录、派生 namespace。只读命令使用 `overlay_namespace`，部署流程用渲染结果校验 |
 | `state.py` | 判断实时副本控制模式，单独处理部署恢复与失败阶段 |
 | `events.py` | 转换和合并 Kubernetes 事件、Pod 生命周期和控制器决策，采集由观测命令执行 |
 | `records.py` | 汇总一次运行的记录并展示路径，不检索其他运行 |
 
-部署命令的 `Environment` 组合这些服务，管理证据、锁与操作状态。
+- `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。
+- 部署命令组由 `DeployContext` 持有本次命令的 `Session`。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。普通 `status` 也保留诊断证据，只有变更操作才需要获取锁。
 
 ## 输出与退出码
 
