@@ -164,6 +164,8 @@ def write_state(env: "Environment", phase: str, **details: object) -> dict:
         # Stopping/restoring can change the owner without deploying the new mode.
         previous.pop("paramsSha256", None)
         previous.pop("manifestSha256", None)
+        previous.pop("controllerConfigSha256", None)
+        previous.pop("controllerImageDigest", None)
     value = {**previous, **details, "phase": phase, "updatedAt": utc().isoformat()}
     env.cluster.apply([_state_object(env, value)], dry_run=False)
     return value

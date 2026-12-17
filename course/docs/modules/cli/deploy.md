@@ -39,6 +39,12 @@ python -B -m cli status --check --checks shared,persistence
 python -B -m cli status --check --checks restart-desktop
 ```
 
+**B2 专项验收** 需要从就绪的 fixed 环境单独执行。它会切入自研控制器，检查运行身份和手动伸缩互斥，再回到 fixed 核对预留，保留业务数据。准备条件与恢复方式见 [B2 交接契约](../../../deploy/retail/README.md#b2-交接契约)。
+
+```powershell
+python -B -m cli status --check --checks autoscaler
+```
+
 ## 模式与部署身份
 
 | 模式 | 部署物 | 副本控制方 | 控制额度 |
@@ -59,6 +65,7 @@ python -B -m cli status --check --checks restart-desktop
 ```text
 deploy/
 ├─ deploy.py        安装或切换模式（deploy fixed/hpa/autoscaler）
+├─ controller_image.py  B2 源码摘要、镜像构建、导入与校验
 ├─ manifest.py      清单渲染与对象目录（Kustomize → 派生集合/卷/镜像）
 ├─ images.py        镜像准备（deploy 内部步骤）
 ├─ stop.py          业务副本缩到 0，保留数据（stop）
@@ -77,5 +84,7 @@ deploy/
 ```
 
 部署资产位于 `course/deploy/`。从 [index.json](../../../deploy/index.json) 读取指针，`local.json` 管理本机证据路径。商城的 namespace、配额、业务与后端集合、PVC、镜像和基础副本由 `retail/overlays/local` 渲染结果派生。`control/targets.json` 仅登记伸缩目标，`lab/` 提供控制命名空间、预算、Lease 与 Metrics Server 参数。文件布局和调参方法沿页首的部署配置总纲查询。
+
+[B2 部署目录](../../../deploy/control/autoscaler/) 包含策略参数 `params.json`、单副本模板 `deployment.yaml`、`Dockerfile` 与 `image.lock.json`。CLI 根据源码和镜像输入构建控制器，并在切换前验证身份和预算。
 
 本地 UI 使用 `kubectl port-forward`。旧的 `serve`、`build-catalog` 和 `verify-source` 已移除。需要重建时按 `upstream.lock.json` 的源码与官方 Dockerfile 手工执行，历史练习记录保留在本机证据和工作目录。

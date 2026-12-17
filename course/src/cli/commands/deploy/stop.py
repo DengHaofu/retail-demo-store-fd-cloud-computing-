@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from . import Environment, command_run, require, utc
 from . import status
-from .modes import stop_controllers
+from .modes import reservation_replicas, set_reservation, stop_controllers
 
 
 def stop_workloads(env: Environment) -> dict:
@@ -15,9 +15,8 @@ def stop_workloads(env: Environment) -> dict:
         env.cluster.scale(workload["kind"], workload["name"], 0, namespace=env.namespace)
     for workload in workloads:
         env.cluster.wait_workload(workload["kind"], workload["name"], namespace=env.namespace, replicas=0)
-    reservation = int(env.params("fixed")["reservationReplicas"])
-    env.cluster.scale("deployment", env.reservation, reservation, namespace=env.control_ns)
-    env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns, replicas=reservation)
+    reservation = reservation_replicas(env, "fixed")
+    set_reservation(env, "fixed")
     pvc = env.cluster.get("pvc", namespace=env.namespace)["items"]
     expected = {volume["claim"] for volume in env.restore_volumes}
     require({claim["metadata"]["name"] for claim in pvc} == expected,

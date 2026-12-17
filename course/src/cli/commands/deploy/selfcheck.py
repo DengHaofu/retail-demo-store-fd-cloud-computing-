@@ -6,20 +6,21 @@ import os
 import subprocess
 import sys
 import time
+from copy import copy
 from decimal import ROUND_CEILING
 from pathlib import Path
 from uuid import uuid4
 
 from lib.kubernetes import quantity
 
-from . import COURSE_ROOT, SRC_ROOT, Environment, require, utc
-from . import deploy, probes, restore as restore_module, status
+from . import COURSE_ROOT, SRC_ROOT, DeploymentError, Environment, require, utc
+from . import deploy, probes, restore as restore_module, scale, status
 from .modes import live_mode, metrics_available
 
 CHECKS = ("budget", "ownership", "shared", "persistence", "hpa-catalog",
           "hpa-carts", "restart", "restore")
 DEFAULT_CHECKS = CHECKS
-OPTIONAL_CHECKS = ("restart-desktop",)
+OPTIONAL_CHECKS = ("restart-desktop", "autoscaler")
 
 
 def _data_empty(env: Environment) -> bool:
@@ -90,9 +91,14 @@ def check_ownership(env: Environment) -> dict:
     deploy.switch(env, "hpa")
     deploy.switch(env, "hpa")
     before = env.cluster.get("hpa", namespace=env.namespace)["items"]
+    # Inject a missing controller pointer only in this copy. The default suite
+    # must exercise rejection without depending on the presence of T03 or Docker builds.
+    unavailable = copy(env)
+    unavailable._control_plane = {**env.control_plane, "controller": None}
+    unavailable.__dict__.pop("b2", None)
     try:
-        deploy.switch(env, "autoscaler")
-    except Exception as error:
+        deploy.switch(unavailable, "autoscaler")
+    except DeploymentError as error:
         require("not been delivered" in str(error), "Unexpected B2 failure")
         missing = str(error)
     else:
@@ -391,6 +397,31 @@ def _cluster_ready(env: Environment) -> bool:
         return False
 
 
+def check_autoscaler(env: Environment) -> dict:
+    """Exercise a real controller without resetting any business data."""
+    require(live_mode(env) == "fixed", "Autoscaler acceptance requires fixed mode")
+    deploy.verify(env)
+    running = deploy.switch(env, "autoscaler")
+    try:
+        controller = running["controller"]
+        require(controller["healthy"] and controller["ready"] == 1 and len(controller["pods"]) == 1
+                and not running["hpas"] and controller["configSha256"] == running["recordedState"]["controllerConfigSha256"],
+                "B2 runtime identity or ownership mismatch")
+        env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns, replicas=0)
+        try:
+            scale.scale_service(env, env.targets[0], 1)
+        except DeploymentError as error:
+            require("scale requires fixed mode" in str(error), "Unexpected scale failure")
+        else:
+            raise DeploymentError("scale accepted while B2 owned replicas")
+    finally:
+        restored = deploy.switch(env, "fixed")
+    require(not restored["controller"]["pods"] and not restored["hpas"], "Controller shutdown not confirmed")
+    env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns, replicas=1)
+    return {"passed": True, "controller": controller, "identity": running["recordedState"],
+            "scaleRejected": True, "reservationRestored": True}
+
+
 def _finalize(env: Environment) -> None:
     try:
         if live_mode(env) != "fixed":
@@ -407,6 +438,14 @@ def check(env: Environment, names: list[str] | None = None) -> dict:
     require(all(name in CHECKS or name in OPTIONAL_CHECKS for name in selected),
             "Unknown acceptance check: " + ", ".join(name for name in selected
                                                       if name not in CHECKS + OPTIONAL_CHECKS))
+    if "autoscaler" in selected or "restart-desktop" in selected:
+        require(len(selected) == 1, "Run each optional acceptance check separately")
+    if selected == ["autoscaler"]:
+        with env.mutation():
+            env.validate_cluster()
+            outcome = check_autoscaler(env)
+            env.save("check-autoscaler", outcome)
+            return {"passed": True, "checks": {"autoscaler": outcome}, "finalState": deploy.verify(env)}
     if selected == ["restart-desktop"]:
         env.validate_cluster()
         require(live_mode(env) == "fixed", "restart-desktop requires a stable fixed mode")
@@ -418,7 +457,7 @@ def check(env: Environment, names: list[str] | None = None) -> dict:
         result = {"passed": True, "checks": {"restart-desktop": outcome},
                   "finalState": deploy.verify(env),
                   "finalDataCounts": probes.data_counts(env),
-                  "dependencies": {"B2": "awaiting T03 real controller integration",
+                  "dependencies": {"B2": "optional: status --check --checks autoscaler",
                                    "S0": "awaiting T05 capacity calibration and parameter freeze"},
                   "scope": "T01 platform acceptance only; no formal experiment number assigned."}
         env.save("check-restart-desktop", outcome)
@@ -470,7 +509,7 @@ def check(env: Environment, names: list[str] | None = None) -> dict:
         return {"passed": all(value["passed"] for value in outcomes.values()),
                 "checks": outcomes, "finalState": verification,
                 "finalDataCounts": probes.data_counts(env),
-                "dependencies": {"B2": "awaiting T03 real controller integration",
+                "dependencies": {"B2": "optional: status --check --checks autoscaler",
                                  "S0": "awaiting T05 capacity calibration and parameter freeze"},
                 "scope": "T01 platform acceptance only; no formal experiment number assigned."}
 

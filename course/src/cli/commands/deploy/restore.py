@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from . import OWNER, Environment, command_run, require, utc
 from . import probes, status
-from .modes import stop_controllers
+from .modes import set_reservation, stop_controllers
 
 
 def restore_data(env: Environment) -> dict:
@@ -87,8 +87,7 @@ def restore_data(env: Environment) -> dict:
             env.cluster.scale("deployment", name, replicas, namespace=env.namespace)
         for name in env.business_services:
             env.cluster.wait_workload("deployment", name, namespace=env.namespace)
-        env.cluster.scale("deployment", env.reservation, int(fixed["reservationReplicas"]), namespace=env.control_ns)
-        env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns)
+        set_reservation(env, "fixed")
         counts = probes.data_counts(env)
         require(all(value == 0 for value in counts.values()), f"Restore did not empty business data: {counts}")
         require(probes.catalog_fingerprint(env) == existing_catalog, "Fixed catalog changed")

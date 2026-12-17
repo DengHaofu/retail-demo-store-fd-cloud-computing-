@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from .. import Environment, require
-from . import assert_only_owner, reservation_replicas
+from . import assert_only_owner
 
 
 def _params(env: Environment) -> Mapping[str, object]:
@@ -27,8 +27,6 @@ def check(env: Environment) -> Mapping[str, object]:
 def start(env: Environment) -> Mapping[str, object]:
     env.check_lease()
     params = _params(env)
-    env.cluster.scale("deployment", env.reservation, reservation_replicas(env, "fixed"), namespace=env.control_ns)
-    env.cluster.wait_workload("deployment", env.reservation, namespace=env.control_ns)
     for name, count in params["replicas"].items():  # type: ignore[union-attr]
         env.cluster.scale("deployment", name, int(count), namespace=env.namespace)
     for name in env.targets:

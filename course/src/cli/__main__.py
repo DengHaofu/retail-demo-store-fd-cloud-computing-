@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = commands.add_parser("status", help="查看当前模式、副本与指标")
     status_parser.add_argument("--check", action="store_true",
                                help="运行破坏性平台验收（会切换模式、压测、重启节点并清空数据）")
-    status_parser.add_argument("--checks", help="逗号分隔的验收项，缺省全部")
+    status_parser.add_argument("--checks", help="逗号分隔，缺省八项平台验收。autoscaler 和 restart-desktop 分别单独执行")
     status_parser.set_defaults(
         handler=lambda args: output.success(
             "status",
