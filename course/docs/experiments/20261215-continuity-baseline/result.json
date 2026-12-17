@@ -49,7 +49,7 @@
             "consistent": false
           },
           "loadProblems": [
-            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig D:\\gits\\retail-demo-store\\course\\.local\\kind-cluster\\private\\kubeconfig --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
+            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig <kubeconfig> --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
           ],
           "loadTotals": {
             "success": 130,
@@ -93,7 +93,7 @@
             "consistent": false
           },
           "loadProblems": [
-            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig D:\\gits\\retail-demo-store\\course\\.local\\kind-cluster\\private\\kubeconfig --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
+            "window 5: invalid (executor failed: kubectl timed out after 70.0s: kubectl --kubeconfig <kubeconfig> --context kind-retail-kind --request-timeout=30s exec -i -n retail-dev pod/checkout-7b6d9ff585-5njrl -- node)"
           ],
           "loadTotals": {
             "success": 130,
