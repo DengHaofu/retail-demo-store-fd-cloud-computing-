@@ -1,0 +1,4 @@
+interface:
+  display_name: "课程项目 PR 验收"
+  short_description: "按任务需求审查代码改动和单测盲区，生成独立复现用例并离线复验"
+  default_prompt: "请用 $pr-review 验收当前分支，核对任务要求和现有测试，独立复现可能的回归并给出合入建议。"
