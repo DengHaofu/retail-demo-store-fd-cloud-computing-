@@ -7,7 +7,7 @@ TypedDicts below (documentation only: nothing is enforced at runtime).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol, TypedDict
 
@@ -85,9 +85,10 @@ class ResourceReader(Protocol):
 
 
 class ReplicaExecutor(Protocol):
-    def apply(self, targets: Mapping[str, int]) -> Mapping[str, object]:
-        """返回逐服务结果 {service: {"status": "accepted"|"failed"|..., ...}}；
-        请求被接受不等于 Pod 已就绪 / accepted is not ready."""
+    def apply(self, targets: Mapping[str, int], *,
+              should_stop: Callable[[], bool] | None = None) -> Mapping[str, object]:
+        """每次写入前检查停止信号。保留在途结果，未发出的请求记为 skipped。
+        返回逐服务的 accepted、failed 或 skipped。请求被接受不等于 Pod 已就绪。"""
         ...
 
 

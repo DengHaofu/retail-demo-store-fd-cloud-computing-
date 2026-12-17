@@ -77,8 +77,8 @@ def start(config_path: Path) -> int:
 
     def on_signal(signum: int, _frame: object) -> None:
         # Only set flags here: an in-flight replica write keeps running to completion.
-        board.mark_stopping()
         stop_event.set()
+        board.mark_stopping()
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)

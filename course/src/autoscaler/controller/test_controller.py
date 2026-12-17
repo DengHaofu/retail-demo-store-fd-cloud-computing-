@@ -6,7 +6,7 @@ import threading
 import unittest
 
 from autoscaler import api
-from autoscaler.adapters import StdoutRecorder
+from autoscaler.adapters import StdoutRecorder, build_replica_executor
 from autoscaler.controller import CapacityController
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
@@ -54,7 +54,7 @@ class FakeExecutor:
     def __init__(self, fail=False):
         self.calls, self.fail = [], fail
 
-    def apply(self, targets):
+    def apply(self, targets, *, should_stop=None):
         self.calls.append(dict(targets))
         if self.fail:
             raise RuntimeError("forbidden")
@@ -166,7 +166,7 @@ class ScriptedExecutor:
     def __init__(self, outcomes):
         self.calls, self.outcomes = [], outcomes
 
-    def apply(self, targets):
+    def apply(self, targets, *, should_stop=None):
         self.calls.append(dict(targets))
         return {name: dict(self.outcomes[name]) for name in targets if name in self.outcomes}
 
@@ -252,6 +252,30 @@ class WriteFailureTest(unittest.TestCase):
 
 
 class StopDuringCycleTest(unittest.TestCase):
+    def test_stop_during_first_patch_skips_second_without_recording_success(self):
+        stop = threading.Event()
+        calls = []
+
+        def request(path, method, body):
+            calls.append((method, path.split("/")[-2]))
+            stop.set()  # 第一条请求尚未返回时收到停止信号。
+            return body
+
+        executor = build_replica_executor({"namespace": "test", "policy": POLICY}, request)
+        board = api.StatusBoard()
+        board.mark_config("abc")
+        controller = build(metrics=FakeMetrics(qps=(120, 90)), executor=executor)
+        controller.on_cycle = board.update
+        summary = controller.reconcile(now=NOW, stop_event=stop)
+
+        self.assertEqual(calls, [("PATCH", "carts")])
+        self.assertEqual(summary["execution"]["carts"]["status"], "accepted")
+        self.assertEqual(summary["execution"]["catalog"], {"status": "skipped", "reason": "stopping"})
+        self.assertFalse(summary["ok"])
+        self.assertIsNone(board.snapshot()["lastSuccessAt"])
+        self.assertEqual(board.snapshot()["writesTotal"], 1)
+        self.assertEqual(board.snapshot()["writeFailuresTotal"], 0)
+
     def test_sigterm_during_observe_prevents_the_write(self):
         stop, executor = threading.Event(), FakeExecutor()
 

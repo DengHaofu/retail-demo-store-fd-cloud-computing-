@@ -24,7 +24,8 @@ class StatusBoard:
     """控制器状态板（线程安全）/ thread-safe controller state shared with the HTTP thread."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # 主线程更新快照时也可能收到 SIGTERM，信号处理器会调用 mark_stopping。
+        self._lock = threading.RLock()
         self.started_at = _now()
         self.config_loaded = False
         self.config_sha256: str | None = None

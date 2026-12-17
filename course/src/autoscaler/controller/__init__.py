@@ -118,13 +118,16 @@ class CapacityController:
             else:
                 with self._writing:
                     try:
-                        execution = dict(self.executor.apply(changes))
+                        should_stop = stop_event.is_set if stop_event is not None else None
+                        execution = dict(self.executor.apply(changes, should_stop=should_stop))
                     except Exception as error:
                         execution = {name: {"status": "failed", "error": str(error)} for name in changes}
                 for name in changes:  # an executor that silently drops a target did not write it
                     execution.setdefault(name, {"status": "failed", "error": "executor returned no result"})
         failed = sorted(name for name, outcome in execution.items()
                         if isinstance(outcome, Mapping) and outcome.get("status") == "failed")
+        skipped = sorted(name for name, outcome in execution.items()
+                         if isinstance(outcome, Mapping) and outcome.get("status") == "skipped")
 
         # Record: one JSONL line per service (observe expects `ts` + `service`).
         services: Mapping[str, Mapping[str, object]] = result["services"]  # type: ignore[assignment]
@@ -135,12 +138,14 @@ class CapacityController:
                         **decision})
         # A cycle whose replica write failed (partly or fully) is NOT a successful cycle:
         # it must not refresh lastSuccessAt or keep the controller ready.
-        summary = {**base, "ok": not failed, "changes": dict(changes), "execution": execution,
+        summary = {**base, "ok": not (failed or skipped), "changes": dict(changes), "execution": execution,
                    "budget": result["budget"], "services": services,
                    "durationSeconds": round(time.monotonic() - started, 3)}
         if failed:
             summary.update(stage="execute", failedServices=failed,
                            error=f"replica write failed for {', '.join(failed)}")
+        elif skipped:
+            summary.update(stage="stopping", skippedServices=skipped)
         self._notify(summary)
         return summary
 

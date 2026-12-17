@@ -333,11 +333,15 @@ class ScaleExecutor:
         self.view = view
         self.allowed = set(allowed)
 
-    def apply(self, targets: Mapping[str, int]) -> Mapping[str, object]:
+    def apply(self, targets: Mapping[str, int], *,
+              should_stop: Callable[[], bool] | None = None) -> Mapping[str, object]:
         results: dict[str, object] = {}
         for name, replicas in sorted(targets.items()):
             if name not in self.allowed:
                 results[name] = {"status": "failed", "error": "not a registered target service"}
+                continue
+            if should_stop is not None and should_stop():
+                results[name] = {"status": "skipped", "reason": "stopping"}
                 continue
             try:
                 response = self.view.scale(name, int(replicas))
