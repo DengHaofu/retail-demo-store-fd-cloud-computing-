@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from lib.config import canonical_json, params_sha256, require_keys, sha256_bytes
 
-from .. import Environment, OWNER, require
+from .. import DeployContext, OWNER, require
 from .. import controller_image, images
 from . import assert_only_owner
 
@@ -19,14 +19,14 @@ class Bundle:
     identity: dict
 
 
-def _config(env: Environment) -> Mapping[str, object]:
+def _config(env: DeployContext) -> Mapping[str, object]:
     config = env.control_plane.get("controller")
     require(isinstance(config, Mapping) and config.get("manifest"),
             "B2 dependency unavailable: T03 controller has not been delivered")
     return config
 
 
-def runtime_config(env: Environment, params: Mapping) -> str:
+def runtime_config(env: DeployContext, params: Mapping) -> str:
     require_keys(params, ("reservationReplicas", "intervalSeconds", "httpPort", "metricsPort",
                           "requestTimeoutSeconds", "dryRun", "policy"), where="autoscaler")
     require("namespace" not in params and params["dryRun"] is False, "B2 requires derived namespace and live mode")
@@ -51,7 +51,7 @@ def runtime_config(env: Environment, params: Mapping) -> str:
     return canonical_json(runtime)
 
 
-def prepare(env: Environment) -> Bundle:
+def prepare(env: DeployContext) -> Bundle:
     config = _config(env)
     require(config.get("shutdownContract") == "SIGTERM-quiesce-before-exit", "Invalid B2 shutdown contract")
     params = env.params("autoscaler")
@@ -106,7 +106,7 @@ def prepare(env: Environment) -> Bundle:
                                      "paramsSha256": params_sha256(params)})
 
 
-def check_access(env: Environment) -> None:
+def check_access(env: DeployContext) -> None:
     """Inspect effective grants, including other bindings to the controller account."""
     subject = f"system:serviceaccount:{env.control_ns}:{env.controller}"
     review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
@@ -136,7 +136,7 @@ def check_access(env: Environment) -> None:
         require(env.cluster.run(args).strip() == "yes", f"Missing controller read permission: {resource}")
 
 
-def check(env: Environment) -> Mapping[str, object]:
+def check(env: DeployContext) -> Mapping[str, object]:
     for obj in env.b2.objects:
         existing = env.cluster.get_optional(obj["kind"].lower(), obj["metadata"]["name"], env.control_ns)
         require(not existing or OWNER.items() <= existing["metadata"].get("labels", {}).items(),
@@ -149,7 +149,7 @@ def check(env: Environment) -> Mapping[str, object]:
     return {"passed": True, "mode": "autoscaler", **env.b2.identity}
 
 
-def start(env: Environment) -> Mapping[str, object]:
+def start(env: DeployContext) -> Mapping[str, object]:
     bundle = env.b2
     env.check_lease()
     env.cluster.apply(bundle.objects, dry_run=False)
@@ -157,7 +157,7 @@ def start(env: Environment) -> Mapping[str, object]:
     return verify(env)
 
 
-def verify(env: Environment) -> dict:
+def verify(env: DeployContext) -> dict:
     owner = assert_only_owner(env, "autoscaler")
     controller = env.cluster.get("deployment", env.controller, namespace=env.control_ns)
     pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns)
@@ -173,7 +173,7 @@ def verify(env: Environment) -> dict:
     return {**owner, **env.b2.identity}
 
 
-def stop(env: Environment) -> Mapping[str, object]:
+def stop(env: DeployContext) -> Mapping[str, object]:
     env.check_lease()
     controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
     if controller:
@@ -185,7 +185,7 @@ def stop(env: Environment) -> Mapping[str, object]:
     return {"mode": "fixed", "controllerStopped": bool(controller)}
 
 
-def snapshot(env: Environment, controller: dict | None, pods: list) -> dict:
+def snapshot(env: DeployContext, controller: dict | None, pods: list) -> dict:
     spec = controller["spec"] if controller else {}
     observed = controller.get("status", {}) if controller else {}
     state = {"desired": spec.get("replicas", 0), "actual": observed.get("replicas", 0),
@@ -216,7 +216,7 @@ def snapshot(env: Environment, controller: dict | None, pods: list) -> dict:
     return state
 
 
-def status(env: Environment) -> Mapping[str, object]:
+def status(env: DeployContext) -> Mapping[str, object]:
     controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
     pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns) if controller else []
     return {"mode": "autoscaler", "controller": snapshot(env, controller, pods)}

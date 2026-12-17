@@ -7,11 +7,11 @@ from decimal import Decimal
 from lib.config import ConfigError
 from lib.kubernetes import effective_requests, quantity, read_resources
 
-from . import Environment, command_run, require, utc
+from . import DeployContext, command_run, require, utc
 from .modes import autoscaler, control_usage, live_mode
 
 
-def snapshot(env: Environment) -> dict:
+def snapshot(env: DeployContext) -> dict:
     """当前模式、副本、HPA/控制器与指标快照；只读。"""
     if not env.cluster.get_optional("namespace", env.namespace):
         return {"mode": "missing", "recordedState": {}, "hpas": [], "controller": None,
@@ -48,7 +48,7 @@ def snapshot(env: Environment) -> dict:
     }
 
 
-def _reported_parameters(env: Environment) -> dict:
+def _reported_parameters(env: DeployContext) -> dict:
     params = {mode: env.params(mode) for mode in ("fixed", "hpa")}
     try:
         params["autoscaler"] = env.params("autoscaler")
@@ -58,7 +58,7 @@ def _reported_parameters(env: Environment) -> dict:
     return params
 
 
-def budget_snapshot(env: Environment) -> dict:
+def budget_snapshot(env: DeployContext) -> dict:
     """按实时 Node/Pod requests 生成资源预算表（不是实际用量）。"""
     data = read_resources(kubeconfig=env.kubeconfig_path, context=env.context,
                           namespace=env.namespace, deployments=env.business_services, timeout_seconds=30)
@@ -135,7 +135,7 @@ def run(*, check: bool = False, checks: Sequence[str] | None = None) -> dict:
                        lambda env: _run(env, check=check, checks=checks))
 
 
-def _run(env: Environment, *, check: bool, checks: Sequence[str] | None) -> dict:
+def _run(env: DeployContext, *, check: bool, checks: Sequence[str] | None) -> dict:
     if check:
         from .selfcheck import check as run_checks
         result = run_checks(env, checks)

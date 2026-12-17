@@ -7,18 +7,18 @@ from collections.abc import Mapping, Sequence
 from lib.config import load
 from lib.kubernetes import effective_requests, quantity
 
-from . import OWNER, DeploymentError, Environment, command_run, manifest_sha256, mode_name, require
+from . import OWNER, DeploymentError, DeployContext, command_run, manifest_sha256, mode_name, require
 from . import images, manifest, probes, status
 from .modes import (assert_only_owner, live_mode, metrics_available,
                     moderegistry, reservation_replicas, set_reservation, stop_controllers)
 
 
-def render(env: Environment) -> list[Mapping]:
+def render(env: DeployContext) -> list[Mapping]:
     """渲染商城清单并注入镜像、目标副本与配置摘要。"""
     return manifest.render(env)
 
 
-def preflight(env: Environment, items: Sequence[Mapping], *, switching: bool = False) -> dict:
+def preflight(env: DeployContext, items: Sequence[Mapping], *, switching: bool = False) -> dict:
     """部署前核对节点、归属、无 HPA、配额与单节点可放置性。"""
     nodes = env.validate_cluster()
     if env.cluster.get_optional("namespace", env.namespace):
@@ -70,7 +70,7 @@ def preflight(env: Environment, items: Sequence[Mapping], *, switching: bool = F
     })  # type: ignore[return-value]
 
 
-def setup_lab(env: Environment) -> dict:
+def setup_lab(env: DeployContext) -> dict:
     """确保 Metrics Server、控制预留、控制配额与 T03 所需的 SA/RBAC 存在。"""
     local = images.prepare_metrics(env)["localRef"]
     metric = env.metrics_config
@@ -145,7 +145,7 @@ def setup_lab(env: Environment) -> dict:
     return env.save("lab", {"reservation": name, "requests": reserve, "metrics": {"localRef": local}})  # type: ignore[return-value]
 
 
-def setup_b2_contract(env: Environment) -> dict:
+def setup_b2_contract(env: DeployContext) -> dict:
     subject = {"kind": "ServiceAccount", "name": env.controller, "namespace": env.control_ns}
     targets = env.targets
     objects = [
@@ -189,7 +189,7 @@ def setup_b2_contract(env: Environment) -> dict:
     })  # type: ignore[return-value]
 
 
-def install_baseline(env: Environment, items: Sequence[Mapping]) -> dict:
+def install_baseline(env: DeployContext, items: Sequence[Mapping]) -> dict:
     """先后端后业务地应用清单；DynamoDB 表只在缺失时创建。"""
     business = [item for item in items if item["kind"] == "Deployment"
                 and item["metadata"]["name"] in env.business_services]
@@ -211,7 +211,7 @@ class RolloutPending(DeploymentError):
     """A snapshot taken while the controller is changing replica counts."""
 
 
-def verify(env: Environment) -> dict:
+def verify(env: DeployContext) -> dict:
     deadline = time.monotonic() + env.cluster.operation_timeout_seconds
     while True:
         try:
@@ -223,7 +223,7 @@ def verify(env: Environment) -> dict:
             time.sleep(2)
 
 
-def _verify_once(env: Environment) -> dict:
+def _verify_once(env: DeployContext) -> dict:
     catalog = env.catalog()
     pods = env.cluster.get("pods", namespace=env.namespace)["items"]
     pvc = env.cluster.get("pvc", namespace=env.namespace)["items"]
@@ -291,7 +291,7 @@ def _verify_once(env: Environment) -> dict:
     })  # type: ignore[return-value]
 
 
-def _mode_objects(env: Environment, mode: str) -> list[Mapping]:
+def _mode_objects(env: DeployContext, mode: str) -> list[Mapping]:
     if mode == "hpa":
         import cli.commands.deploy.modes.hpa as hpa_mode
         return list(hpa_mode.objects(env))
@@ -300,7 +300,7 @@ def _mode_objects(env: Environment, mode: str) -> list[Mapping]:
     return []
 
 
-def _identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> tuple[dict, list]:
+def _identity(env: DeployContext, mode: str, baseline: Sequence[Mapping]) -> tuple[dict, list]:
     items = [*baseline, *_mode_objects(env, mode)]
     version = env.version_info()
     identity = {"mode": mode, "version": version["version"], "digest": version["digest"],
@@ -312,14 +312,14 @@ def _identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> tuple
     return identity, items
 
 
-def _record_identity(env: Environment, mode: str, baseline: Sequence[Mapping]) -> dict:
+def _record_identity(env: DeployContext, mode: str, baseline: Sequence[Mapping]) -> dict:
     identity, items = _identity(env, mode, baseline)
     env.save("rendered-manifest", {"sha256": identity["manifestSha256"], "items": items})
     env.state("ready", **identity, error=None)
     return identity
 
 
-def switch(env: Environment, target: str) -> dict:
+def switch(env: DeployContext, target: str) -> dict:
     """停旧控制方、应用固定基线并启动目标模式；调用方必须已持有 Lease。"""
     target = mode_name(target)
     before = status.snapshot(env)
@@ -376,7 +376,7 @@ def run(*, mode: str = "fixed", smoke: bool = False) -> dict:
     return command_run("deploy", lambda env: _run(env, mode=mode, smoke=smoke))
 
 
-def _run(env: Environment, *, mode: str, smoke: bool) -> dict:
+def _run(env: DeployContext, *, mode: str, smoke: bool) -> dict:
     target = mode_name(mode)
     require(not smoke or target != "autoscaler", "--smoke requires fixed or hpa mode")
     with env.mutation():

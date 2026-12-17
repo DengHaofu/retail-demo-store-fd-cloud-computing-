@@ -1,4 +1,4 @@
-"""部署命令共用的环境上下文：配置、路径、证据、集群与 Docker 访问。"""
+"""部署命令共用的执行上下文，组合 Session 并管理证据、操作锁与状态。"""
 from __future__ import annotations
 
 import json
@@ -15,14 +15,13 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from lib.config import (canonical_json, load, params_sha256, require_keys,
-                        require_mapping, sha256_bytes, sha256_file)
-from lib.kubernetes import KubernetesError, quantity
+from lib.config import canonical_json, load, params_sha256, sha256_bytes, sha256_file
+from lib.kubernetes import Cluster, KubernetesError, quantity
 from lib.kubernetes.images import require_containerd
 from cli.services import ServiceError
-from cli.services.settings import ProjectSettings, REPO_ROOT, COURSE_ROOT, SRC_ROOT
-from cli.services.runtime import build_cluster
-from cli.services.manifests import _normalize_manifest, manifest_sha256
+from cli.services.settings import ProjectSettings, REPO_ROOT, COURSE_ROOT, SRC_ROOT as SRC_ROOT
+from cli.services.runtime import Session
+from cli.services.manifests import manifest_sha256
 from lib.storage import write_json_atomic
 
 OWNER = {"course.retail/managed-by": "environment"}
@@ -51,8 +50,8 @@ def require(condition: object, message: str) -> None:
 
 
 def command_run(command: str, function):
-    """构造 Environment 并执行；最终结果与失败都写规范 result.json。"""
-    env = Environment(command)
+    """构造 DeployContext 并执行；最终结果与失败都写规范 result.json。"""
+    env = DeployContext(command)
     try:
         # Check before taking the Lease. Keep diagnostics and shutdown available on old installations.
         if command not in ("status", "stop"):
@@ -92,18 +91,17 @@ def mode_name(value: str) -> str:
         raise DeploymentError(f"Unknown mode: {value}") from error
 
 
-class Environment:
-    """一次命令运行的外部依赖、派生事实与证据目录。"""
+class DeployContext:
+    """一次部署相关命令的执行上下文，业务命名空间以渲染后的清单为准。"""
 
     def __init__(self, command: str, config_path: Path | None = None) -> None:
         self.command = command
         try:
-            self.settings = ProjectSettings(config_path)
-            self.settings.validate_deployment()
+            self.session = Session(config_path, deployment=True, trace=self._trace)
         except ServiceError as error:
             raise DeploymentError(str(error)) from error
         settings = self.settings
-        self.config_path = settings.config_path
+        self.config_path = self.session.config_path
         self.deploy_dir = settings.deploy_dir
         self.config = settings.index
         self.cluster_config_path = settings.cluster_config_path
@@ -112,15 +110,15 @@ class Environment:
         self.base_manifest, self.overlay = settings.base_manifest, settings.overlay
         self.image_lock_path, self.upstream = settings.image_lock_path, settings.upstream
         self.control_plane_path, self._control_plane = settings.control_plane_path, settings.control_plane
-        self.metrics_path, self._metrics = settings.metrics_path, settings.metrics_config
-        self.targets_path, self._targets = settings.targets_path, settings.targets
+        self.metrics_path = settings.metrics_path
+        self.targets_path = settings.targets_path
 
         stamp = utc().strftime("%Y%m%dT%H%M%S%fZ")
         slug = command.replace(" ", "-")
         self.evidence = self.resolve(self.local["evidenceDir"]) / f"{stamp}-{slug}"
         self.evidence.mkdir(parents=True)
-        self.context = settings.context
-        self.kubeconfig_path = settings.kubeconfig_path
+        self.context = self.session.context
+        self.kubeconfig_path = self.session.kubeconfig_path
         self.kind_binary = COURSE_ROOT / str(self.cluster_config["kind"]["binary"])
         self.docker = ["docker", "--context", str(self.cluster_config["docker"]["context"])]
         self.env = dict(os.environ, DOCKER_CONTEXT=str(self.cluster_config["docker"]["context"]))
@@ -128,9 +126,16 @@ class Environment:
         self._log_lock = threading.Lock()
         self._lease = None
         self._catalog = None
-        self.cluster = build_cluster(settings, trace=self._trace)
 
     # ------------------------------------------------------------------ 基本属性
+    @property
+    def settings(self) -> ProjectSettings:
+        return self.session.settings
+
+    @property
+    def cluster(self) -> Cluster:
+        return self.session.cluster
+
     def resolve(self, path: object) -> Path:
         """解析相对 index.json 的路径。"""
         return self.settings.resolve(path)
@@ -145,11 +150,11 @@ class Environment:
 
     @property
     def metrics_config(self) -> Mapping[str, object]:
-        return self._metrics
+        return self.session.metrics_config
 
     @property
     def control_ns(self) -> str:
-        return str(self._control_plane["controlNamespace"])
+        return self.session.control_ns
 
     @property
     def reservation(self) -> str:
@@ -157,11 +162,11 @@ class Environment:
 
     @property
     def controller(self) -> str:
-        return str(self._control_plane["controllerDeployment"])
+        return self.session.controller
 
     @property
     def targets(self) -> list[str]:
-        return list(self._targets)
+        return list(self.session.targets)
 
     def params(self, mode: str) -> Mapping[str, object]:
         name = mode_name(mode)

@@ -1,11 +1,11 @@
 """`scale --service <名> --replicas <n>`：仅 fixed 模式下改单个已登记业务服务。"""
 from __future__ import annotations
 
-from . import Environment, command_run, require, utc
+from . import DeployContext, command_run, require, utc
 from .modes import live_mode
 
 
-def scale_service(env: Environment, service: str, replicas: int) -> dict:
+def scale_service(env: DeployContext, service: str, replicas: int) -> dict:
     env.check_lease()
     require(service in env.business_services,
             f"Service is not registered for scale: {service}")
@@ -52,6 +52,6 @@ def run(*, service: str, replicas: int) -> dict:
     return command_run("scale", lambda env: _run(env, service=service, replicas=replicas))
 
 
-def _run(env: Environment, *, service: str, replicas: int) -> dict:
+def _run(env: DeployContext, *, service: str, replicas: int) -> dict:
     with env.mutation():
         return scale_service(env, service, replicas)

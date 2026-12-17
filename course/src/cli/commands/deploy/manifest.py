@@ -4,10 +4,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from lib.config import load, sha256_file
+from lib.config import load
 
 from . import OWNER, require, DeploymentError
 from .images import _source_parts
@@ -15,10 +15,10 @@ from cli.services import ServiceError
 from cli.services import manifests as service_manifests
 
 if TYPE_CHECKING:
-    from . import Environment
+    from . import DeployContext
 
 
-def render_raw(env: "Environment") -> list[Mapping]:
+def render_raw(env: "DeployContext") -> list[Mapping]:
     try:
         return service_manifests.render_raw(env.settings, env.cluster)
     except ServiceError as error:
@@ -40,7 +40,7 @@ class Catalog(service_manifests.Catalog):
             raise DeploymentError(str(error)) from error
 
 
-def render(env: "Environment") -> list[Mapping]:
+def render(env: "DeployContext") -> list[Mapping]:
     """在原始清单上注入镜像、目标副本、归属标签与配置摘要。"""
     catalog = env.catalog()
     catalog.require_targets(env.targets)

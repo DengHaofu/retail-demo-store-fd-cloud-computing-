@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .. import Environment, require
+from .. import DeployContext, require
 from . import assert_only_owner
 
 
-def _params(env: Environment) -> Mapping[str, object]:
+def _params(env: DeployContext) -> Mapping[str, object]:
     params = env.params("fixed")
     replicas = params.get("replicas")
     require(isinstance(replicas, dict), "fixed: replicas must be an object")
@@ -18,13 +18,13 @@ def _params(env: Environment) -> Mapping[str, object]:
     return params
 
 
-def check(env: Environment) -> Mapping[str, object]:
+def check(env: DeployContext) -> Mapping[str, object]:
     """校验参数；模式切换由 deploy 负责先停旧控制方。"""
     params = _params(env)
     return {"passed": True, "mode": "fixed", "params": params}
 
 
-def start(env: Environment) -> Mapping[str, object]:
+def start(env: DeployContext) -> Mapping[str, object]:
     env.check_lease()
     params = _params(env)
     for name, count in params["replicas"].items():  # type: ignore[union-attr]
@@ -34,12 +34,12 @@ def start(env: Environment) -> Mapping[str, object]:
     return assert_only_owner(env, "fixed")
 
 
-def stop(env: Environment) -> Mapping[str, object]:
+def stop(env: DeployContext) -> Mapping[str, object]:
     """fixed 没有独立控制进程；确认没有 HPA 或控制器在写副本即可。"""
     return assert_only_owner(env, "fixed")
 
 
-def status(env: Environment) -> Mapping[str, object]:
+def status(env: DeployContext) -> Mapping[str, object]:
     params = _params(env)
     replicas = {}
     for name in env.targets:

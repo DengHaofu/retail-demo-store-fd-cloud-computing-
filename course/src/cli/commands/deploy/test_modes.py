@@ -5,7 +5,7 @@ from cli.commands.deploy import DeploymentError
 from cli.commands.deploy.modes import autoscaler, fixed, hpa, reservation_replicas
 
 
-class FakeEnvironment:
+class FakeDeployContext:
     namespace = "retail-dev"
     control_ns = "retail-control"
     targets = ["catalog", "carts"]
@@ -28,7 +28,7 @@ class FakeEnvironment:
 
 class HpaObjectsTest(unittest.TestCase):
     def test_two_cpu_hpas_with_shared_bounds(self):
-        objects = hpa.objects(FakeEnvironment())
+        objects = hpa.objects(FakeDeployContext())
         self.assertEqual([item["metadata"]["name"] for item in objects], ["catalog-cpu", "carts-cpu"])
         for item in objects:
             spec = item["spec"]
@@ -38,31 +38,31 @@ class HpaObjectsTest(unittest.TestCase):
             self.assertEqual(spec["behavior"]["scaleDown"]["stabilizationWindowSeconds"], 60)
 
     def test_invalid_bounds_are_rejected(self):
-        environment = FakeEnvironment(hpa_params={
+        env = FakeDeployContext(hpa_params={
             "reservationReplicas": 1, "minReplicas": 4, "maxReplicas": 1,
             "cpuUtilization": 60, "scaleUpPeriodSeconds": 15,
             "scaleDownWindowSeconds": 60, "scaleDownPeriodSeconds": 30,
         })
         with self.assertRaisesRegex(DeploymentError, "minReplicas"):
-            hpa.objects(environment)
+            hpa.objects(env)
 
 
 class FixedParamsTest(unittest.TestCase):
     def test_targets_must_match(self):
-        environment = FakeEnvironment(fixed_params={"reservationReplicas": 1, "replicas": {"catalog": 1}})
+        env = FakeDeployContext(fixed_params={"reservationReplicas": 1, "replicas": {"catalog": 1}})
         with self.assertRaisesRegex(DeploymentError, "registered targets"):
-            fixed.check(environment)
+            fixed.check(env)
 
     def test_reservation_replicas_must_be_non_negative(self):
-        environment = FakeEnvironment(fixed_params={"reservationReplicas": -1, "replicas": {"catalog": 1, "carts": 1}})
+        env = FakeDeployContext(fixed_params={"reservationReplicas": -1, "replicas": {"catalog": 1, "carts": 1}})
         with self.assertRaisesRegex(DeploymentError, "non-negative"):
-            reservation_replicas(environment, "fixed")
+            reservation_replicas(env, "fixed")
 
 
 class AutoscalerHandoffTest(unittest.TestCase):
     def test_missing_controller_fails_with_delivery_message(self):
         with self.assertRaisesRegex(DeploymentError, "not been delivered"):
-            autoscaler._config(FakeEnvironment(controller=None))
+            autoscaler._config(FakeDeployContext(controller=None))
 
 
 if __name__ == "__main__":

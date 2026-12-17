@@ -11,13 +11,13 @@ from uuid import uuid4
 from . import OWNER, DeploymentError, require, utc
 
 if TYPE_CHECKING:
-    from . import Environment
+    from . import DeployContext
 
 
 class OperationLock:
     """集群 Lease 操作锁；续租失败或被发现抢占时停止写入。"""
 
-    def __init__(self, env: "Environment") -> None:
+    def __init__(self, env: "DeployContext") -> None:
         self.env = env
         self.name = str(env.control_plane["leaseName"])
         self.lease_seconds = int(env.control_plane["leaseSeconds"])
@@ -132,7 +132,7 @@ class OperationLock:
         self.release()
 
 
-def _state_object(env: "Environment", value: dict) -> dict:
+def _state_object(env: "DeployContext", value: dict) -> dict:
     name = str(env.control_plane["stateConfigMap"])
     return {
         "apiVersion": "v1",
@@ -142,7 +142,7 @@ def _state_object(env: "Environment", value: dict) -> dict:
     }
 
 
-def read_state(env: "Environment") -> dict:
+def read_state(env: "DeployContext") -> dict:
     if not env.cluster.get_optional("namespace", env.control_ns):
         return {}
     existing = env.cluster.get_optional("configmap", str(env.control_plane["stateConfigMap"]), env.control_ns)
@@ -156,7 +156,7 @@ def read_state(env: "Environment") -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def write_state(env: "Environment", phase: str, **details: object) -> dict:
+def write_state(env: "DeployContext", phase: str, **details: object) -> dict:
     """记录阶段与诊断字段；必须持有 Lease。"""
     env.check_lease()
     previous = read_state(env)

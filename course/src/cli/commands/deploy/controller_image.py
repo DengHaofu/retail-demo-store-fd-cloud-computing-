@@ -9,7 +9,7 @@ from pathlib import Path
 from lib.config import canonical_json, load, sha256_bytes
 from lib.kubernetes.images import archive_config_digests
 
-from . import SRC_ROOT, Environment, require
+from . import SRC_ROOT, DeployContext, require
 from . import images
 
 # Include the package initializers required by Python, but no host image,
@@ -40,7 +40,7 @@ def build_inputs(src: Path, dockerfile: Path, lock: dict) -> tuple[str, dict[str
     return sha256_bytes(canonical_json([lock, hashes]).encode()), files
 
 
-def prepare(env: Environment, config: dict) -> dict:
+def prepare(env: DeployContext, config: dict) -> dict:
     lock_path = env.resolve(config["imageLock"])
     lock = load(lock_path)
     require(set(lock) == {"repository", "platform", "baseImage"}, "Unexpected B2 image lock fields")

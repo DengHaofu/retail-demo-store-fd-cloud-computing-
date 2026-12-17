@@ -12,12 +12,12 @@ from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from . import Environment, require, utc
+from . import DeployContext, require, utc
 
 HTTP_EXECUTOR = """const http=require('http');const x=JSON.parse(process.argv[1]);const r=http.request(x.url,{method:x.method,headers:x.headers,agent:false},s=>{let b='';s.on('data',c=>b+=c);s.on('end',()=>console.log(JSON.stringify({status:s.statusCode,body:b})));});r.on('error',e=>{console.error(e.message);process.exit(1)});r.setTimeout(20000,()=>r.destroy(new Error('timeout')));if(x.body)r.write(x.body);r.end();"""
 
 
-def service_http(env: Environment, url: str, method: str = "GET", body=None, headers=None,
+def service_http(env: DeployContext, url: str, method: str = "GET", body=None, headers=None,
                  executor: str = "deployment/checkout"):
     """从固定 Checkout Pod 经 Service 名称发起真实请求；定向 Pod 读取只用于共享状态核验。"""
     if executor.startswith("deployment/"):
@@ -42,12 +42,12 @@ def service_http(env: Environment, url: str, method: str = "GET", body=None, hea
         return result["body"]
 
 
-def catalog_fingerprint(env: Environment) -> str:
+def catalog_fingerprint(env: DeployContext) -> str:
     products = service_http(env, "http://catalog/catalog/products?size=10000")
     return hashlib.sha256(json.dumps(products, sort_keys=True).encode()).hexdigest()
 
 
-def dynamodb(env: Environment, action: str, body: dict):
+def dynamodb(env: DeployContext, action: str, body: dict):
     """经 UI 端口转发读取 DynamoDB Local；签名与表名由平台维护。"""
     with env.forward("service/carts-dynamodb", 8000) as base:
         now = utc()
@@ -68,14 +68,14 @@ def dynamodb(env: Environment, action: str, body: dict):
             return json.loads(response.read())
 
 
-def dynamodb_table_name(env: Environment) -> str:
+def dynamodb_table_name(env: DeployContext) -> str:
     config = env.cluster.get("configmap", "carts", namespace=env.namespace)["data"]
     require(config["RETAIL_CART_PERSISTENCE_DYNAMODB_CREATE_TABLE"] == "false",
             "Carts startup would delete shared data; managed table creation must be disabled")
     return config["RETAIL_CART_PERSISTENCE_DYNAMODB_TABLE_NAME"]
 
 
-def ensure_dynamodb_table(env: Environment) -> dict:
+def ensure_dynamodb_table(env: DeployContext) -> dict:
     name = dynamodb_table_name(env)
     try:
         result = dynamodb(env, "DescribeTable", {"TableName": name})
@@ -107,7 +107,7 @@ def ensure_dynamodb_table(env: Environment) -> dict:
     return env.save("dynamodb-table", {"name": name, "managedBy": "T01; create only when missing, never delete on service startup"})
 
 
-def order_ids(env: Environment) -> set[str]:
+def order_ids(env: DeployContext) -> set[str]:
     text = env.cluster.exec(env.namespace, "statefulset/orders-postgresql", [
         "psql", "-U", "orders", "-d", "orders", "-At", "-c",
         "SELECT coalesce(json_agg(id), '[]'::json) FROM orders;",
@@ -115,7 +115,7 @@ def order_ids(env: Environment) -> set[str]:
     return set(json.loads(text.strip()))
 
 
-def data_counts(env: Environment) -> dict[str, int]:
+def data_counts(env: DeployContext) -> dict[str, int]:
     count = 0
     body = {"TableName": dynamodb_table_name(env), "Select": "COUNT", "ConsistentRead": True}
     while True:
@@ -128,7 +128,7 @@ def data_counts(env: Environment) -> dict[str, int]:
     return {"orders": len(order_ids(env)), "cartItems": count, "checkoutKeys": int(redis.strip())}
 
 
-def seed(env: Environment) -> dict:
+def seed(env: DeployContext) -> dict:
     """种入一组跨副本共享状态 fixture；返回可重复比对的快照。"""
     customer = "t01-" + uuid4().hex
     product = service_http(env, "http://catalog/catalog/products")[0]
@@ -144,7 +144,7 @@ def seed(env: Environment) -> dict:
     return {"customer": customer, "cart": cart, "checkout": checkout, "product": product}
 
 
-def assert_seed(env: Environment, fixture: dict) -> None:
+def assert_seed(env: DeployContext, fixture: dict) -> None:
     customer = fixture["customer"]
     require(service_http(env, f"http://carts/carts/{customer}/items") == fixture["cart"],
             "Shared cart data changed")
@@ -152,7 +152,7 @@ def assert_seed(env: Environment, fixture: dict) -> None:
             "Shared checkout data changed")
 
 
-def metrics_count(env: Environment, pod: dict, service: str) -> tuple[float, str]:
+def metrics_count(env: DeployContext, pod: dict, service: str) -> tuple[float, str]:
     path = "/metrics" if service == "catalog" else "/actuator/prometheus"
     text = service_http(env, f"http://{pod['status']['podIP']}:8080{path}")
     matches = []
@@ -169,7 +169,7 @@ def metrics_count(env: Environment, pod: dict, service: str) -> tuple[float, str
     return sum(matches), text
 
 
-def burst(env: Environment, url: str, count: int = 100) -> dict:
+def burst(env: DeployContext, url: str, count: int = 100) -> dict:
     script = ("const h=require('http');let n=0,ok=0,errors=0;function next(){if(n++>=100){if(ok+errors===100)"
               "console.log(JSON.stringify({ok,errors}));return}h.get(process.argv[1],{agent:false},r=>{r.resume();"
               "r.on('end',()=>{if(r.statusCode===200)ok++;else errors++;next()})}).on('error',()=>{errors++;next()})}"
@@ -179,7 +179,7 @@ def burst(env: Environment, url: str, count: int = 100) -> dict:
     return result
 
 
-def smoke(env: Environment) -> dict:
+def smoke(env: DeployContext) -> dict:
     """一次 UI 购物流程，核对 PostgreSQL 订单确实新增。"""
     before = order_ids(env)
     jar = CookieJar()
