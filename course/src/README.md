@@ -29,7 +29,7 @@ course/src/
 ├─ lib/                 共用能力：kubernetes、metrics、storage、config
 ├─ cli/                 命令行入口：deploy、query、observe、load
 ├─ autoscaler/          集群内控制器：core、ports、controller、adapters、api
-└─ experiments/         批量评测：batch、manifest、continuity、analysis
+└─ experiments/         批量评测：matrix、batch、observation、manifest、archive、records、continuity、analysis
 ```
 
 ### 依赖方向
@@ -242,25 +242,31 @@ autoscaler/
 
 ```text
 experiments/
-├─ __main__.py   入口：python -m experiments（run / analyze / continuity）
-├─ batch.py      矩阵、子进程管理、重跑
+├─ __main__.py    入口：python -m experiments（run / analyze / continuity / continuity-scenario / continuity-analyze）
+├─ matrix.py      实验矩阵的结构校验与加载
+├─ batch.py       子进程调用、串行编排与重跑
 ├─ observation.py 观测基线、负载与采样窗口覆盖校验
-├─ manifest.py   实验身份与文件清单
-├─ continuity/   扩容接流与缩容退出验证
-└─ analysis/     关联、统计、绘图（plots.py 需可选依赖 matplotlib）
+├─ manifest.py    实验身份：构建、一致性校验、漂移核对
+├─ archive.py     归档目录布局与文件清单
+├─ records.py     三类记录的共享读取、UTC 时间解析与 load 窗口投影
+├─ continuity/    扩容接流与缩容退出验证
+└─ analysis/      关联、统计、绘图（plots.py 需可选依赖 matplotlib）
 ```
 
 - **只经命令行**：每条实验 = 一条 `python -m cli ...` 子进程；参数、退出码、证据路径都从 JSON 读，不解析日志。评测层不直连集群、不改副本，需要观测就用 `cli query` / `cli events`。
 - **一条 run 的完整流程**：`cli restore`（可选，恢复业务初态）→ `cli deploy <mode>`（读出实际部署身份）→ `cli observe` 与 `cli load run` 并行（同一 `recordsDir`）→ 收尾校验采集完整性。观测必须先于压测启动，否则压测期间没有集群侧证据；压测结束、失败或取消都要回收观测进程。
 - **采集不完整即失败**：`cli load run` 会把执行器故障记进窗口并继续，顶层 `ok` 仍可为真。因此本层独立核对 `stoppedEarly`、`windowsPlanned`/`windowsWritten` 与 `verification`，任一不满足就报 `capture_incomplete` 并保留证据，不把不完整采集当成功。失败组在 `runs.json` 保留尝试、错误与证据路径，跳过成功清单构造。
 - **观测生命周期**：发压前等待同一轮的两个目标服务、带 UID 的 Pod 与预算行，允许首轮因无差分而无效。压测期间持续检查观测进程，观测自行退出则终止本次压测并报错。收尾会限时等待尾窗落盘，再主动停止观测。没有伸缩事件不影响验收。
-- **时间覆盖**：按 UTC 半开区间对齐。每个有效负载窗口须与至少一轮有效采样有正时长交集，该轮须同时包含基线中的两个目标服务、带 UID 的 Pod 和预算。多窗口实验还须在发压期间至少完成一次这样的采样，避免用结束后才恢复的长窗替代全过程。允许采样起止时间错位，不要求逐秒覆盖。
+- **时间覆盖** 按 UTC 半开区间对齐，记录须有显式时区。每个有效负载窗口须与至少一轮有效采样有正时长交集，该轮须同时包含基线中的两个目标服务、带 UID 的 Pod 和预算。多窗口实验还须在发压期间至少完成一次这样的采样，避免用结束后才恢复的长窗替代全过程。允许采样起止时间错位，不要求逐秒覆盖。
 - **身份取实际值**：manifest 的 `version`/`imageDigest`/`paramsSha256`/`manifestSha256` 来自 `deploy` 的 stdout，不抄矩阵声明值；`loadParams` 取实际压测计划与采集窗口数。矩阵 `conditions` 只用于核对漂移，对不上就报 `condition_drift` 并指出组别与字段。
 - **预算只比稳定条件**：`nodeBudget` 顶层放 `nodeCount`、可分配 CPU/内存、`businessQuota`、`controlReserved`，完整快照留在 `snapshot` 里作为证据。跨组比较只比这些容量条件，`observedAt`、Pod UID 与实时用量不参与——否则同一环境的两次部署必然不匹配。
 - **重试隔离**：每次尝试用独立的 `<output>/<label>/attempt-N/`，不追加到上一次的 records；正式汇总只读选中的成功尝试。
 - **编排归它**：跑几组、什么顺序、失败重试与跳过、产物归档都在这一层；`cli` 不知道实验、矩阵和重跑的存在。
 - **清单**：`manifest.json` 记录实验身份（编号、模式、版本、镜像摘要、`paramsSha256`、`manifestSha256`、负载参数、节点预算、压测位置）与文件清单，是回溯入口；三组对照的一致性检查以这些字段为输入。`manifestSha256` 已覆盖探针、preStop、宽限期等生命周期配置，不单列摘要。字段分两类：条件字段（`version`/`imageDigest`/`loadParams`/`nodeBudget`/`loadLocation`）三组必须逐项一致，策略字段（`mode`/`paramsSha256`/`manifestSha256`）按对照设计不同。
-- **分析与连续性**：`continuity/` 做扩容接流与缩容退出验证，有两种形态——独立触发（fixed 模式下经 `cli scale` 制造一次副本增减，`observe` 记录事件）和并入自研控制器正式运行（只观察，触发来自控制器）。不做逐请求分析，只按窗口与触发时刻归因。
+- **连续性分析** `continuity-analyze` 按服务对齐伸缩触发、Pod 生命周期与负载窗口。指定的服务没有触发时返回未归因。省略 `--service` 时沿用选中触发的服务。同一服务优先采用 `scale` 的实际触发时间，没有手动触发时采用观测时间。正式自研控制器运行只观察，评测层不手动伸缩。
+- **触发窗口** 标准输出和 `continuity.json` 的 `transitions` 按时间列出每次触发。满足 `start <= triggerAt < end` 的窗口单列在 `window`，保留 `results`、`latencyMs`、有效性和原因。未命中时为 `null`。前后统计只计相邻触发之间的完整有效窗口。顶层 `trigger`、`triggerAt`、`before` 和 `after` 对应首次触发。分析不推断单条请求。
+- **T04 独立形态 C1/C2 场景** `continuity-scenario` 核对 fixed、无 HPA 与控制器、起始副本的期望数、实际数和就绪数。取得观测基线后开始持续负载，按计划经 `cli scale` 依次触发 C1 扩容和 C2 缩容，触发消息并入 `events.jsonl`。场景与 `run` 共用观测回收、尾窗等待、负载摘要和落盘记录校验。提前停止、核验失败、窗口缺失或回收异常均返回失败，并保留已有记录。
+- **独立场景的指标缺失** 仅当伸缩目标仍有完整 Pod UID 且标记 `partial=true`，同轮另一目标和预算有效时，允许在 `coverage` 中保留诊断。原始无效采样保持无效，多窗口实验在发压期间仍须至少完成一次完整有效采样。正式矩阵 `experiments run` 不适用这条例外。
 - **图表是可选依赖**：`analysis.summarize` 默认导出 `summary.json` 与 CSV；PNG 需要 matplotlib，缺失时自动跳过（`analyze` 结果里 `figuresSkipped=true`），基础运行仍只用标准库。`--no-plots` 可显式关闭绘图。
 - **归档**：正式归档的 `meta.md`、结果与图放 `course/docs/experiments/<id>/`，原始数据不入库。
 
@@ -322,7 +328,7 @@ experiments/
 | `cli/commands/observe` | 已实现 | 前台采样写 cluster/events 记录，收尾导出 summary.json |
 | `cli/commands/load` | 已实现 | 计划驱动的分阶段负载（集群内 Node 执行器），写 load.jsonl 与 load-summary.json |
 | `autoscaler` | 骨架 | 包已按集群内形态建立；决策、循环、适配器、`/status` 待实现 |
-| `experiments` | 已实现 | `run` / `analyze` / `continuity` 可用；`run` 按矩阵串行调 CLI 并写 manifest，`analyze` 导出 summary、CSV 与 PNG（PNG 需可选依赖 matplotlib，缺失时自动只出 CSV） |
+| `experiments` | 已实现 | `run` / `analyze` / `continuity` / `continuity-scenario` / `continuity-analyze` 可用；`run` 按矩阵串行调 CLI 并写 manifest，`analyze` 导出 summary、CSV 与 PNG（PNG 需可选依赖 matplotlib，缺失时自动只出 CSV），`continuity-scenario` 执行 T04 独立形态 C1/C2 场景 |
 
 ### B. 起步命令
 
@@ -348,6 +354,8 @@ python -B -m experiments run --matrix plans/modes.json --output-dir ../.evidence
 python -B -m experiments analyze --records-dir ../.evidence/experiments/E01/records --output-dir ../.evidence/experiments/E01/analysis
 python -B -m experiments analyze --records-dir <目录> --output-dir <目录> --no-plots
 python -B -m experiments continuity --experiment-id E01 --service carts --replicas 2 --records-dir ../.evidence/experiments/E01/records
+python -B -m experiments continuity-scenario --experiment-id T04 --service carts --plan cli/commands/load/plans/smoke.json --records-dir ../.evidence/experiments/T04/records --base-replicas 1 --up-replicas 2 --up-at 35 --down-at 75
+python -B -m experiments continuity-analyze --records-dir ../.evidence/experiments/T04/records --service carts --output-dir ../.evidence/experiments/T04/analysis
 ```
 
 离线测试（在 `course/src` 下运行，发现与放置规则见硬约束 8）：

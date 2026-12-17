@@ -15,6 +15,8 @@ from pathlib import Path
 from lib.config import canonical_json, sha256_bytes
 from lib.storage import write_json_atomic
 
+from experiments import archive
+
 MANIFEST_FIELDS: tuple[str, ...] = (
     "experimentId",  # 实验编号
     "mode",  # 模式
@@ -163,6 +165,136 @@ def identity(manifest: Mapping[str, object]) -> str:
     _check(manifest)
     payload = {field: manifest[field] for field in CONDITION_FIELDS}
     return sha256_bytes(canonical_json(payload).encode("utf-8"))
+
+
+def build_run_records(
+    matrix: Mapping[str, object],
+    results: Sequence[Mapping[str, object]],
+    output_dir: Path,
+) -> list[dict[str, object]]:
+    """把每条 run 的结果整理成带 manifest 的记录（不写盘）。
+
+    身份字段取**实际部署返回值**（``deploy`` 的 stdout），不抄矩阵里的声明值：
+    声明值只用于 :func:`detect_drift` 核对漂移，抄它会让实际部署变化被掩盖。
+    ``loadParams`` 取实际压测计划与采集结果，``nodeBudget`` 取部署返回的预算。
+    失败尝试保留原始错误与步骤，不伪造成功清单。
+    """
+    conditions = dict(matrix.get("conditions") or {})
+    runs = list(matrix.get("runs") or [])  # type: ignore[arg-type]
+    records: list[dict[str, object]] = []
+    for run, outcome in zip(runs, results):
+        label = str(run["label"])
+        if not outcome.get("ok"):
+            records.append(dict(outcome))
+            continue
+        deployed = dict(outcome.get("deployed") or {})
+        capture = dict(outcome.get("capture") or {})
+        attempt_dir = archive.selected_attempt_dir(output_dir, label, outcome)
+        records.append({
+            "label": label,
+            "ok": bool(outcome.get("ok")),
+            "recordsDir": outcome.get("recordsDir"),
+            "attempts": outcome.get("attempts"),
+            "selectedAttempt": outcome.get("selectedAttempt"),
+            "capture": capture,
+            "error": outcome.get("error"),
+            "manifest": build(
+                experiment_id=f"{matrix['experimentId']}-{label}",
+                mode=str(run["mode"]),
+                # 以下四项来自实际部署，缺失时 build 会拒绝，不会静默用声明值。
+                version=str(deployed.get("version", "")),
+                image_digest=str(deployed.get("digest", "")),
+                params_sha256=str(deployed.get("paramsSha256", "")),
+                manifest_sha256=str(deployed.get("manifestSha256", "")),
+                load_params=actual_load_params(run, capture),
+                node_budget=actual_budget(deployed, conditions),
+                load_location=str(deployed.get("loadLocation")
+                                  or conditions.get("loadLocation", "")),
+                files=archive.list_files(attempt_dir) if attempt_dir else [],
+            ),
+        })
+    return records
+
+
+def actual_load_params(
+    run: Mapping[str, object],
+    capture: Mapping[str, object],
+) -> dict[str, object]:
+    """实际压测计划与采集窗口数；不用矩阵声明值。"""
+    params: dict[str, object] = {"plan": str(run["plan"])}
+    for key in ("windowsPlanned", "windowsWritten", "validWindows",
+                "stoppedEarly", "consistent"):
+        if capture.get(key) is not None:
+            params[key] = capture[key]
+    return params
+
+
+def actual_budget(
+    deployed: Mapping[str, object],
+    conditions: Mapping[str, object],
+) -> dict[str, object]:
+    """把部署返回的完整预算快照压成稳定条件 + 原始快照。
+
+    完整快照含 ``observedAt``、``categories``（Pod UID、实时用量）、
+    ``controlUsage`` 等易变字段，直接进 ``nodeBudget`` 会让 B0/B1 必然不匹配。
+    这里只把 :data:`BUDGET_CONDITION_KEYS` 里的稳定容量条件提到顶层供跨组
+    比较，快照本身放在 ``snapshot`` 里留作证据。
+    """
+    budget = deployed.get("budget")
+    if not isinstance(budget, Mapping) or not budget:
+        declared = dict(conditions.get("nodeBudget") or {})
+        if declared:
+            declared["source"] = "matrix-declared"
+        return declared
+
+    nodes = budget.get("nodeResources") or []
+    cpu = sum(_number(node.get("allocatableCpuMilli")) for node in nodes)
+    memory = sum(_number(node.get("allocatableMemoryBytes")) for node in nodes)
+    return {
+        "nodeCount": len(nodes),
+        "allocatableCpuMilli": round(cpu, 3),
+        "allocatableMemoryBytes": int(memory),
+        "businessQuota": budget.get("businessQuota"),
+        "controlReserved": budget.get("controlReserved"),
+        "snapshot": dict(budget),
+    }
+
+
+def detect_drift(
+    matrix: Mapping[str, object],
+    records: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """把实际部署值与矩阵声明值逐字段核对，返回漂移描述。"""
+    conditions = dict(matrix.get("conditions") or {})
+    declared = {
+        "version": conditions.get("version"),
+        "imageDigest": conditions.get("imageDigest"),
+        "loadLocation": conditions.get("loadLocation"),
+    }
+    problems: list[str] = []
+    for record in records:
+        manifest = record.get("manifest")
+        if not isinstance(manifest, Mapping):
+            continue
+        actual = {
+            "version": manifest["version"],
+            "imageDigest": manifest["imageDigest"],
+            "loadLocation": manifest["loadLocation"],
+        }
+        for field, expected in declared.items():
+            if expected and actual[field] != expected:
+                problems.append(
+                    f"{record['label']}: {field} declared {expected!r} "
+                    f"but deployed {actual[field]!r}")
+    return problems
+
+
+def _number(value: object) -> float:
+    """把 ``"1800.000"`` 这类数值文本转成 float；无法解析时记 0。"""
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _check(manifest: Mapping[str, object]) -> None:

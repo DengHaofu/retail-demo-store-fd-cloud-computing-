@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from threading import Event
 
-from lib.storage import append_jsonl, iter_jsonl
+from lib.storage import append_jsonl
 
 from experiments import batch
+from experiments.records import load_window, parse_ts, read_rows
 
 #: 触发方：独立形态由 CLI scale 产生，正式形态由控制器产生。
 TRIGGER_SCALE = "scale-observed"
@@ -30,6 +31,22 @@ REQUIRED_MODE = "fixed"
 
 class ContinuityError(RuntimeError):
     """模式不符、控制器在跑或 CLI 调用失败。"""
+
+
+def fixed_snapshot(*, cwd: Path | None, timeout: float, stop_event: Event) -> Mapping[str, object]:
+    """独立场景起步和每次触发前都重新核对控制权。"""
+    status = batch.invoke_cli(("status",), timeout=timeout, cwd=cwd, stop_event=stop_event)
+    if not status.get("ok"):
+        raise ContinuityError(f"status failed: {status.get('error')}")
+    snapshot = status.get("stdout") or {}
+    mode = snapshot.get("mode")
+    if mode != REQUIRED_MODE or snapshot.get("hpas"):
+        raise ContinuityError(
+            f"scale requires {REQUIRED_MODE} mode without HPA; current mode is {mode!r}")
+    controller = snapshot.get("controller") or {}
+    if controller.get("actual") or controller.get("pods"):
+        raise ContinuityError("autoscaler is running; scale is not allowed")
+    return snapshot
 
 
 def run_isolated(
@@ -51,17 +68,7 @@ def run_isolated(
     records_dir = Path(output_dir)
     records_dir.mkdir(parents=True, exist_ok=True)
 
-    status = batch.invoke_cli(("status",), timeout=timeout, cwd=cwd, stop_event=stop_event)
-    if not status.get("ok"):
-        raise ContinuityError(f"status failed: {status.get('error')}")
-    snapshot = status.get("stdout") or {}
-    mode = snapshot.get("mode")
-    if mode != REQUIRED_MODE:
-        raise ContinuityError(
-            f"scale requires {REQUIRED_MODE} mode; current mode is {mode!r}")
-    controller = snapshot.get("controller") or {}
-    if int(controller.get("actual") or 0) > 0:
-        raise ContinuityError("autoscaler is running; scale is not allowed")
+    fixed_snapshot(cwd=cwd, timeout=timeout, stop_event=stop_event)
 
     scaled = batch.invoke_cli(
         ("scale", "--service", service, "--replicas", str(target_replicas)),
@@ -110,66 +117,73 @@ def analyze(
     不补零。
     """
     root = Path(records_dir)
-    events = [row for row in iter_jsonl(root / "events.jsonl") if row.get("record") == "events"]
-    load_rows = [row for row in iter_jsonl(root / "load.jsonl") if row.get("record") == "load"]
+    events = read_rows(root, "events.jsonl", "events")
+    load_rows = read_rows(root, "load.jsonl", "load")
     if not load_rows:
         raise ValueError(f"No load records in {root}")
 
-    trigger = _pick_trigger(events, service=service)
-    moment = trigger_at or _trigger_moment(trigger)
-    windows = [_window(row) for row in load_rows]
-    if moment is None:
+    candidates = [row for row in events if row.get("category") == "scaling"
+                  and (service is None or row.get("service") == service)]
+    # 同一服务以手动触发为准，避免把 observe 稍晚记录的变化重复计为一次触发。
+    manual = [row for row in candidates if row.get("source") == "scale"]
+    triggers = manual or candidates
+    if service is None and triggers:
+        service = triggers[0].get("service")
+    triggers = [row for row in triggers if row.get("service") == service]
+    if trigger_at is not None:
+        if trigger_at.tzinfo is None:
+            raise ValueError("trigger_at requires an explicit timezone")
+        timeline = [(trigger_at, triggers[0] if triggers else None)]
+    else:
+        timeline = [(at, row) for row in triggers if (at := _trigger_moment(row)) is not None]
+        timeline.sort(key=lambda pair: pair[0])
+
+    windows = [load_window(row) for row in load_rows]
+    result = {"recordsDir": str(root), "service": service, "windows": windows}
+    if not timeline:
         return {
-            "recordsDir": str(root),
-            "trigger": trigger,
-            "triggerAt": None,
-            "before": None,
-            "after": None,
+            **result, "transitions": [],
+            "trigger": triggers[0] if triggers else None,
+            "triggerAt": None, "before": None, "after": None,
             "note": "no trigger time available; windows not attributed",
-            "windows": windows,
         }
 
-    before = [item for item in windows if item["end"] and _parse_ts(item["end"]) <= moment]
-    after = [item for item in windows if item["start"] and _parse_ts(item["start"]) >= moment]
+    intervals = []
+    for item in windows:
+        start, end = parse_ts(item["start"]), parse_ts(item["end"])
+        if start is not None and end is not None and start < end:
+            intervals.append((start, end, item))
+
+    transitions = []
+    for i, (moment, trigger) in enumerate(timeline):
+        previous = timeline[i - 1][0] if i else None
+        following = timeline[i + 1][0] if i + 1 < len(timeline) else None
+        # [start, end) 命中触发的窗口单列。前后只合计相邻触发间的完整窗口。
+        before = [item for start, end, item in intervals
+                  if end <= moment and (previous is None or start > previous)]
+        after = [item for start, end, item in intervals
+                 if start > moment and (following is None or end <= following)]
+        current = next((item for start, end, item in intervals if start <= moment < end), None)
+        transitions.append({
+            "trigger": trigger, "triggerAt": moment.isoformat(), "window": current,
+            "before": _aggregate(before), "after": _aggregate(after),
+        })
+
     lifecycle = [
         {"ts": row.get("ts"), "reason": row.get("reason"),
          "pod": row.get("pod"), "podUid": row.get("podUid"), "service": row.get("service")}
         for row in events
-        if row.get("category") == "podLifecycle"
+        if row.get("category") == "podLifecycle" and row.get("service") == service
     ]
+    # 保留原有单触发入口，完整时间线见 transitions。
+    first = transitions[0]
     return {
-        "recordsDir": str(root),
-        "trigger": trigger,
-        "triggerAt": moment.isoformat(),
-        "before": _aggregate(before),
-        "after": _aggregate(after),
-        "lifecycle": lifecycle,
-        "lifecycleCount": len(lifecycle),
-        "windows": windows,
+        **result, "transitions": transitions,
+        "trigger": first["trigger"], "triggerAt": first["triggerAt"],
+        "before": first["before"], "after": first["after"],
+        "lifecycle": lifecycle, "lifecycleCount": len(lifecycle),
         "attribution": "window-level only; no per-request inference",
     }
-
-
-def _pick_trigger(
-    events: list[Mapping[str, object]],
-    *,
-    service: str | None = None,
-) -> Mapping[str, object] | None:
-    """挑一条伸缩触发事件作为触发时刻来源。
-
-    优先手动触发（``source=scale``，字段是 ``at``）：它是真正的操作时刻；
-    没有手动触发时退回观测到的伸缩记录（字段是 ``ts``）。指定 ``service``
-    时只在该服务的记录里挑，避免误用另一个服务的触发。
-    """
-    candidates = [row for row in events if row.get("category") == "scaling"]
-    if service:
-        scoped = [row for row in candidates if row.get("service") == service]
-        if scoped:
-            candidates = scoped
-    manual = [row for row in candidates if row.get("source") == "scale"]
-    if manual:
-        return manual[0]
-    return candidates[0] if candidates else None
 
 
 def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:
@@ -177,31 +191,10 @@ def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:
     if not trigger:
         return None
     for key in ("at", "ts"):
-        moment = _parse_ts(trigger.get(key))
+        moment = parse_ts(trigger.get(key))
         if moment is not None:
             return moment
     return None
-
-
-def _window(row: Mapping[str, object]) -> dict[str, object]:
-    """压一条 load 记录成窗口摘要；无效窗口保留原因。"""
-    window = row.get("window") or {}
-    results = row.get("results") or {}
-    return {
-        "windowIndex": row.get("windowIndex"),
-        "phase": row.get("phase"),
-        "start": window.get("start"),
-        "end": window.get("end"),
-        "valid": bool(window.get("valid")),
-        "reason": window.get("reason"),
-        "issued": row.get("issued"),
-        "completed": row.get("completed"),
-        "success": results.get("success"),
-        "http4xx": results.get("http4xx"),
-        "http5xx": results.get("http5xx"),
-        "timeout": results.get("timeout"),
-        "connectError": results.get("connectError"),
-    }
 
 
 def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
@@ -211,8 +204,13 @@ def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
         return None
     issued = sum(int(item["issued"] or 0) for item in valid)
     completed = sum(int(item["completed"] or 0) for item in valid)
-    failures = sum(int(item["http5xx"] or 0) + int(item["timeout"] or 0)
-                   + int(item["connectError"] or 0) for item in valid)
+
+    def failed(item: Mapping[str, object]) -> int:
+        results = item.get("results") or {}
+        return sum(int(results.get(kind) or 0)
+                   for kind in ("http5xx", "timeout", "connectError"))
+
+    failures = sum(failed(item) for item in valid)
     return {
         "windows": len(valid),
         "invalidWindows": len(windows) - len(valid),
@@ -222,20 +220,6 @@ def _aggregate(windows: list[Mapping[str, object]]) -> dict[str, object] | None:
         "errorRate": round(failures / issued, 6) if issued else None,
         "completionRate": round(completed / issued, 6) if issued else None,
     }
-
-
-def _parse_ts(value: object) -> datetime | None:
-    """解析 ISO 8601 时间戳；``Z`` 后缀按 UTC 处理。"""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def archive_trigger(source_evidence: Path, records_dir: Path) -> Path:

@@ -17,6 +17,7 @@ patches:
   - path: remove-unused.yaml
   - path: app-config.yaml
   - path: backends.yaml
+  - path: lifecycle.yaml
   - target:
       kind: Deployment|StatefulSet
     patch: |-
