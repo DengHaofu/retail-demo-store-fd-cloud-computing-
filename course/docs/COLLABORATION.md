@@ -85,13 +85,16 @@
 | skill 的命名、目录结构与归属 | 本文件「目录所有权」 |
 | 各 skill 的操作步骤、配置字段与排错 | 对应 skill 的 `SKILL.md` 及其 `references/` |
 | 指标字段字典与采集口径 | T02 交付物 |
-| CLI 命令面与记录模型（命令、参数、产出、三类记录） | [代码空间](../src/README.md) |
-| 代码包结构、接口与初始化状态 | [代码空间](../src/README.md)；签名与 TODO 以源码为准 |
+| 跨包依赖、开发约束与离线测试入口 | [代码空间](../src/README.md) |
+| 代码包结构、接口、实现状态与示例 | [lib](modules/lib.md)、[cli](modules/cli.md)、[autoscaler](modules/autoscaler.md)、[experiments](modules/experiments.md)，签名与 TODO 以源码为准 |
+| CLI 公共输出与各命令组的参数、产出 | [公共契约](modules/cli.md)、[部署](modules/cli/deploy.md)、[查询](modules/cli/query.md)、[观测](modules/cli/observe.md)、[压测](modules/cli/load.md) |
+| 三类记录的写入边界与归档布局 | [跨包记录与产物](modules/records.md) |
 | 决策规则与参数 | T03 交付物 |
 | 实验评价口径与结论 | T05 交付物 |
 
 数值类事实（版本、配额、预算、超时、镜像摘要）以配置或运行证据为准；其他文档只引用文件与字段，或标明来源与推导，不另立一份“当前值”。
 
+- 模块内部变更由对应代码负责人同步 `course/docs/modules/` 下的模块页。CLI 命令组各自维护 `modules/cli/` 下的页面。只有跨包约定、测试入口或导航变化时才改 `course/src/README.md`。
 - 需求或约束变化：先判断是否触及 TEAM 的共同前提或实验场景；触及则先改 `TEAM.md` 中的对应条目，再落到 `tasks/T0x`；只影响单个任务交付细节的，直接改对应 `T0x`。
 - 平台状态（通过/未验证）只在 `TEAM.md` 的"平台当前状态"用三行维护，不逐条抄实验日志。
 - 命令与路径变更（目录移动、配置字段改名）由改动者负责同步该 skill 的 `SKILL.md` 与相关需求文档，否则视为未完成。

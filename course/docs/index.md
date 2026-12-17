@@ -10,7 +10,16 @@
 | --- | --- | --- |
 | [TEAM.md](TEAM.md) | 主线：共同前提、T01—T06 任务清单、四人职责、两周交付节点、接口约定、实验场景、平台当前状态 | 领任务、看分工与排期、确认口径与状态 |
 | [COLLABORATION.md](COLLABORATION.md) | 协作规范：目录归属、分支与提交、实验排期、数据归位、单一真源与文档同步 | 提代码、报数据、排实验 |
-| [代码空间](../src/README.md) | 四个包的结构、边界、记录模型与命令面 | 开发与接入代码 |
+| [代码空间](../src/README.md) | 包间依赖、跨包约束、离线测试与模块导航 | 开发前了解共同约定 |
+| [lib 公共库](modules/lib.md) | 集群与指标访问、存储、配置接口 | 复用公共能力 |
+| [CLI 入口](modules/cli.md) | 命令分发、共享服务、输出契约与退出码 | 接入或调用 CLI |
+| [部署与模式切换](modules/cli/deploy.md) | 部署、自检、恢复、停止与单服务副本 | 操作或核对平台 |
+| [查询与事件](modules/cli/query.md) | 服务、Pod、实时与归档事件 | 读取运行状态 |
+| [观测](modules/cli/observe.md) | 采样和事件归一、记录收尾 | 采集集群侧记录 |
+| [压测](modules/cli/load.md) | 计划、执行器与负载结果核验 | 发压或检查窗口 |
+| [autoscaler 容量控制器](modules/autoscaler.md) | 控制循环、协议、适配器与只读接口 | 接入集群内控制器 |
+| [experiments 实验编排](modules/experiments.md) | 矩阵执行、完整性校验、身份核对、连续性与分析 | 组织和分析实验 |
+| [跨包记录与产物](modules/records.md) | 三类记录的来源及归档目录 | 对接记录和查找实验产物 |
 | [部署配置总纲](../deploy/README.md) | 分层原则、索引指针、调参导航、跨域边与校验入口 | 改部署配置或判断某参数放哪 |
 | [商城部署](../deploy/retail/README.md) | 官方来源、Kustomize 覆盖、镜像锁、部署与模式切换验证 | 部署或复现商城 |
 | [实验台配置](../deploy/lab/README.md) | Metrics Server 清单、控制预留、租约与 T03 接入参数 | 改实验台参数或排查控制器接入 |
@@ -27,6 +36,7 @@ course/
 │  ├─ index.md         本页：文档索引
 │  ├─ TEAM.md          主线：分工、节点、接口、场景与状态
 │  ├─ COLLABORATION.md 协作规范与单一真源
+│  ├─ modules/         各包与跨包记录文档，CLI 命令组见 modules/cli/
 │  ├─ tasks/           任务需求 T01—T06
 │  ├─ log/             开发记录（README.md 为规则与模板）
 │  └─ experiments/     实验记录（README.md 为规则与模板）
