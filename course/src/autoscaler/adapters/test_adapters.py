@@ -95,6 +95,42 @@ class MetricsReaderTest(unittest.TestCase):
         self.assertFalse(cpu["valid"])
         self.assertIn("partial", cpu["reason"])
 
+    def test_one_incomplete_pod_invalidates_cpu_but_not_qps(self):
+        self.api.routes[f"/api/v1/namespaces/{NS}/pods"]["items"].append(
+            pod("catalog-b", "catalog"))
+        rows = self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]["items"]
+        rows.append({**rows[0], "metadata": {"name": "catalog-b"}})
+        self.reader.read(["catalog"], at=NOW)
+        for i, bad in enumerate(({"timestamp": None}, {"timestamp": "2026-12-13T12:00:00"},
+                                 {"timestamp": "bad"}, {"containers": []},
+                                 {"containers": [{"usage": {}}]}), start=1):
+            with self.subTest(bad=bad):
+                rows[1] = {**rows[0], "metadata": {"name": "catalog-b"}, **bad}
+                sample = self.reader.read(["catalog"], at=NOW + timedelta(seconds=15 * i))["catalog"]
+                self.assertTrue(sample["qps"]["valid"])
+                self.assertFalse(sample["cpu"]["valid"])
+                self.assertIsNone(sample["cpu"]["value"])
+                self.assertIn("catalog-b", sample["cpu"]["reason"])
+
+    def test_no_timestamp_cannot_be_replaced_by_read_time(self):
+        rows = self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]["items"]
+        del rows[0]["timestamp"]
+        cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]
+        self.assertFalse(cpu["valid"])
+        self.assertIsNone(cpu["at"])
+
+    def test_zero_cpu_is_valid_and_oldest_sample_supplies_its_window(self):
+        self.api.routes[f"/api/v1/namespaces/{NS}/pods"]["items"].append(
+            pod("catalog-b", "catalog"))
+        rows = self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]["items"]
+        stamp = (NOW - timedelta(seconds=30)).isoformat()
+        rows.append({"metadata": {"name": "catalog-b"}, "timestamp": stamp,
+                     "window": "12s", "containers": [{"usage": {"cpu": "0"}}]})
+        cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]
+        self.assertTrue(cpu["valid"])
+        self.assertEqual(cpu["value"], 120)
+        self.assertEqual((cpu["at"], cpu["windowSeconds"]), (stamp, 12))
+
     def test_metrics_api_down_is_invalid(self):
         del self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]
         cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]

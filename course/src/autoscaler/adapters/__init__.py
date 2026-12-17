@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -165,34 +166,42 @@ class ClusterMetricsReader:
                 "at": at.isoformat(), "windowSeconds": round(seconds, 3)}
 
     @staticmethod
-    def _cpu(pods: Sequence[Mapping], usage: Mapping[str, Mapping[str, object]] | None,
-             error: str | None, at: datetime) -> dict[str, object]:
+    def _cpu(pods: Sequence[Mapping], usage: Mapping[str, Mapping] | None,
+             error: str | None) -> dict[str, object]:
         if usage is None:
             return {"value": None, "valid": False, "at": None, "reason": f"metrics.k8s.io unavailable: {error}"}
-        names = [str(pod["metadata"]["name"]) for pod in pods]
-        if not names:
+        if not pods:
             return {"value": None, "valid": False, "at": None, "reason": "no running pods"}
-        missing = [name for name in names if name not in usage]
-        if missing:
-            return {"value": None, "valid": False, "at": None,
-                    "reason": f"partial: no usage for {', '.join(sorted(missing))}"}
-        stamps = sorted(str(usage[name]["timestamp"]) for name in names if usage[name].get("timestamp"))
-        return {"value": sum(float(usage[name]["cpuMilli"]) for name in names), "valid": True,  # type: ignore[arg-type]
-                "at": stamps[0] if stamps else at.isoformat(),
-                "windowSeconds": usage[names[0]].get("windowSeconds")}
+        # 只校验本服务的 Pod，避免一个服务的坏样本污染另一个服务。
+        samples = []
+        for pod in pods:
+            name = pod["metadata"]["name"]
+            try:
+                item = usage[name]
+                stamp = datetime.fromisoformat(item["timestamp"])
+                if stamp.tzinfo is None:
+                    raise ValueError("timestamp lacks timezone")
+                containers = item["containers"]
+                expected = pod.get("spec", {}).get("containers", [])
+                if not containers or len(containers) < len(expected):
+                    raise ValueError("missing container usage")
+                values = [_cpu_milli(c["usage"]["cpu"]) for c in containers]
+                if any(not math.isfinite(value) or value < 0 for value in values):
+                    raise ValueError("invalid CPU usage")
+            except (KeyError, ValueError, TypeError, ArithmeticError) as exc:
+                return {"value": None, "valid": False, "at": None,
+                        "reason": f"partial: invalid CPU sample for {name}: {exc}"}
+            samples.append((stamp, sum(values), item.get("window")))
+        oldest, _, duration = min(samples, key=lambda sample: sample[0])
+        window = str(duration).removesuffix("s")
+        return {"value": sum(value for _, value, _ in samples), "valid": True,
+                "at": oldest.astimezone(timezone.utc).isoformat(),
+                "windowSeconds": float(window) if window.replace(".", "", 1).isdigit() else None}
 
     def read(self, services: Sequence[str], *, at: datetime) -> Mapping[str, object]:
-        usage: dict[str, dict[str, object]] | None = None
         usage_error = None
         try:
-            usage = {}
-            for item in self.view.pod_metrics():
-                window = str(item.get("window", "")).rstrip("s")
-                usage[str(item["metadata"]["name"])] = {
-                    "timestamp": item.get("timestamp"),
-                    "windowSeconds": float(window) if window.replace(".", "", 1).isdigit() else None,
-                    "cpuMilli": sum(_cpu_milli(c["usage"]["cpu"]) for c in item.get("containers", [])),
-                }
+            usage = {item["metadata"]["name"]: item for item in self.view.pod_metrics()}
         except Exception as error:
             usage, usage_error = None, str(error)
         snapshot: dict[str, object] = {}
@@ -208,7 +217,7 @@ class ClusterMetricsReader:
             running = [pod for pod in pods if pod.get("status", {}).get("phase") == "Running"]
             snapshot[service] = {
                 "qps": self._qps(service, [pod for pod in running if _ready(pod)], at),
-                "cpu": self._cpu(running, usage, usage_error, at),
+                "cpu": self._cpu(running, usage, usage_error),
             }
         return snapshot
 
