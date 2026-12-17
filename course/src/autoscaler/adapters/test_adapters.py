@@ -66,8 +66,9 @@ class MetricsReaderTest(unittest.TestCase):
         def fetch(url, timeout):
             ip = url.split("//", 1)[1].split(":", 1)[0]
             return ('# TYPE gin_requests_total counter\n'
-                    f'gin_requests_total{{route="/catalog/products"}} {self.counter[ip]}\n'
-                    'gin_requests_total{route="/health"} 9999\n')
+                    f'gin_requests_total{{method="GET",url="/catalog/products"}} {self.counter[ip]}\n'
+                    f'gin_requests_total{{method="GET",url="/health"}} {self.counter[ip] * 2}\n'
+                    f'gin_requests_total{{method="GET",url="/metrics"}} {self.counter[ip] * 3}\n')
 
         self.reader = ClusterMetricsReader(KubeView(self.api, NS), fetch=fetch)
 
@@ -88,6 +89,26 @@ class MetricsReaderTest(unittest.TestCase):
         second = self.reader.read(["catalog"], at=NOW + timedelta(seconds=15))["catalog"]
         self.assertFalse(second["qps"]["valid"])
         self.assertIsNone(second["qps"]["value"])
+
+    def test_carts_qps_includes_non_probe_requests_and_excludes_actuator(self):
+        self.api.routes[f"/apis/apps/v1/namespaces/{NS}/deployments/carts"] = deployment("carts", 1)
+        self.api.routes[f"/api/v1/namespaces/{NS}/pods"] = {"items": [pod("carts-a", "carts")]}
+        counter = "http_server_requests_seconds_count"
+        samples = iter((
+            f'{counter}{{uri="/carts/{{customerId}}/items",method="GET"}} 0 1000',
+            f'{counter}{{uri="/carts/{{customerId}}/items",method="GET"}} 15 16000\n'
+            f'{counter}{{uri="/carts/{{customerId}}/items",method="POST"}} 30\n'
+            f'{counter}{{uri="/actuator/prometheus",method="GET"}} 999',
+            f'{counter}{{uri="/actuator/health",method="GET"}} 999',
+        ))
+        self.reader.fetch = lambda url, timeout: next(samples)
+        self.reader.read(["carts"], at=NOW)
+        second = self.reader.read(["carts"], at=NOW + timedelta(seconds=15))["carts"]["qps"]
+        self.assertTrue(second["valid"])
+        self.assertEqual(second["value"], 3)
+        missing = self.reader.read(["carts"], at=NOW + timedelta(seconds=30))["carts"]["qps"]
+        self.assertFalse(missing["valid"])
+        self.assertIsNone(missing["value"])
 
     def test_metrics_server_missing_pod_is_partial(self):
         self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"] = {"items": []}

@@ -22,27 +22,28 @@ class BudgetProbeTest(unittest.TestCase):
         }
         self.cluster.get.side_effect = [{"status": self.quota}, self.pending]
         self.cluster.wait_for.side_effect = lambda label, predicate, **kw: predicate()
-        self.settings = SimpleNamespace(kubeconfig_path="test", context="ctx", cluster_config={
+        self.settings = SimpleNamespace(cluster_config={
             "images": {"helper": "probe-image"},
             "nodes": [{"name": "worker1", "role": "worker"}, {"name": "cp", "role": "control-plane"}],
         })
         self.catalog = SimpleNamespace(namespace="shop", business_services=["carts"],
                                        quota={"metadata": {"name": "shop-quota"}})
-        self.inventory = Mock(return_value={"nodeResources": [
+        self.cluster.read_resources.return_value = {"nodeResources": [
             {"name": "worker1", "freeCpuMilli": "750.5"}, {"name": "cp", "freeCpuMilli": "2500"},
-        ]})
+        ]}
         self.save, self.check_write = Mock(), Mock()
 
     def probe(self):
         return acceptance.probe_budget(
             self.cluster, self.settings, self.catalog, check_write=self.check_write,
-            on_pending=self.save, read_inventory=self.inventory,
+            on_pending=self.save,
         )
 
     def test_rejection_and_pending_use_distinct_probes_and_only_worker_capacity(self):
         self.assertEqual(self.probe(), {
             "quotaRejection": "exceeded quota", "pendingPodUid": "pending-uid", "pendingCpuRequestMilli": 752,
         })
+        self.cluster.read_resources.assert_called_once_with(namespace="shop", deployments=["carts"])
         rejected = self.cluster.create.call_args.args[0]
         pending, = self.cluster.apply.call_args.args[0]
         self.assertEqual(rejected["spec"]["containers"][0]["resources"]["requests"]["cpu"], "4000m")
@@ -63,7 +64,7 @@ class BudgetProbeTest(unittest.TestCase):
         self.cluster.create.side_effect = KubernetesError("forbidden")
         with self.assertRaisesRegex(ServiceError, "quota admission"):
             self.probe()
-        self.inventory.assert_not_called()
+        self.cluster.read_resources.assert_not_called()
         self.cluster.apply.assert_not_called()
         self.cluster.delete.assert_not_called()
 

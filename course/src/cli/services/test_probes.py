@@ -6,6 +6,8 @@ from io import BytesIO
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from lib import metrics
+
 from . import ServiceError, probes
 
 
@@ -51,15 +53,67 @@ class ProbeTests(unittest.TestCase):
         pod = {"status": {"podIP": "10.0.0.3"}}
         catalog = ('# HELP gin_requests_total\n'
                    'gin_requests_total{path="/catalog/products"} 13\n'
+                   'gin_requests_total{path="/catalog/products",method="POST"} 23\n'
                    'gin_requests_total{path="/health"} 5\n')
         carts = ('http_server_requests_seconds_count{uri="/carts/{customerId}/items",method="GET"} 3\n'
                  'http_server_requests_seconds_count{uri="/carts/{customerId}/items",method="POST"} 7\n'
+                 'http_server_requests_seconds_count{uri="/carts/{customerId}/items"} 17\n'
                  'http_server_requests_seconds_count{uri="/health",method="GET"} 4\n')
         with patch.object(probes, "service_http", side_effect=[catalog, carts]) as read:
             self.assertEqual(probes.metrics_count(self.tools, pod, "catalog"), (13, catalog))
             self.assertEqual(probes.metrics_count(self.tools, pod, "carts"), (3, carts))
         self.assertEqual([call.args[1] for call in read.call_args_list],
                          ["http://10.0.0.3:8080/metrics", "http://10.0.0.3:8080/actuator/prometheus"])
+
+    def test_catalog_probe_reads_sample_value_with_or_without_timestamp(self):
+        pod = {"status": {"podIP": "10.0.0.3"}}
+        for label in ("route", "url"):
+            for timestamp in ("", " 1230000"):
+                text = f'gin_requests_total{{method="GET",{label}="/catalog/products"}} 7' + timestamp
+                with (self.subTest(label=label, timestamp=timestamp),
+                      patch.object(probes, "service_http", return_value=text)):
+                    self.assertEqual(probes.metrics_count(self.tools, pod, "catalog"), (7, text))
+
+    def test_probe_counts_only_target_get_while_observation_counts_all_business(self):
+        pod = {"metadata": {"uid": "p"}, "status": {"podIP": "10.0.0.3"}}
+        catalog = ('gin_requests_total{method="GET",route="/catalog/products",code="200"} 7 1230000\n'
+                   'gin_requests_total{method="GET",route="/catalog/products",code="500"} 2\n'
+                   'gin_requests_total{method="POST",route="/catalog/products"} 4\n'
+                   'gin_requests_total{method="GET",route="/catalog/products/:id"} 5\n'
+                   'gin_requests_total{method="GET",route="/health",path="/catalog/products"} 100\n'
+                   'gin_requests_total{method="GET",route="/metrics"} 200\n')
+        carts = ('http_server_requests_seconds_count{uri="/carts/{customerId}/items",method="GET"} 3 1230000\n'
+                 'http_server_requests_seconds_count{uri="/carts/{customerId}/items",method="POST"} 7\n'
+                 'http_server_requests_seconds_count{uri="/carts/{customerId}/items/{id}",method="GET"} 2\n'
+                 'http_server_requests_seconds_count{uri="/actuator/health",method="GET",'
+                 'route="/carts/{customerId}/items"} 100\n'
+                 'http_server_requests_seconds_count{uri="/actuator/prometheus",method="GET"} 200\n')
+        gin = ('gin_requests_total{code="200",handler="list",host="catalog",method="GET",url="/catalog/products"} 7\n'
+               'gin_requests_total{code="500",handler="list",host="pod:8080",method="GET",url="/catalog/products"} 1\n'
+               'gin_requests_total{method="POST",url="/catalog/products"} 4\n'
+               'gin_requests_total{method="GET",url="/catalog/products/1"} 6\n'
+               'gin_requests_total{method="GET",url="/health",path="/catalog/products"} 100\n'
+               'gin_requests_total{method="GET",url="/metrics"} 200\n')
+        for service, text, target, total in (("catalog", catalog, 9, 18), ("catalog", gin, 8, 18),
+                                             ("carts", carts, 3, 12)):
+            with (self.subTest(service=service, target=target), patch.object(probes, "service_http", return_value=text),
+                  patch.object(metrics, "scrape_pod", return_value=text)):
+                self.assertEqual(probes.metrics_count(self.tools, pod, service), (target, text))
+                row = metrics.scrape_request_totals(self.cluster, namespace="demo", executor="pod/checkout",
+                                                    service=service, pods=[pod])["p"]
+                self.assertTrue(row["valid"])
+                self.assertEqual(row["requestsTotal"], total)
+
+    def test_probe_distinguishes_idle_route_from_missing_counter(self):
+        pod = {"status": {"podIP": "10.0.0.3"}}
+        for text in ('gin_requests_total{method="GET",route="/catalog/products"} 0 1230000',
+                     'gin_requests_total{method="GET",route="/health"} 10'):
+            with self.subTest(text=text), patch.object(probes, "service_http", return_value=text):
+                self.assertEqual(probes.metrics_count(self.tools, pod, "catalog"), (0, text))
+        for text in ("", "process_cpu_seconds_total 5", "gin_requests_total{"):
+            with self.subTest(text=text), patch.object(probes, "service_http", return_value=text):
+                with self.assertRaises(metrics.MetricsError):
+                    probes.metrics_count(self.tools, pod, "catalog")
 
     def test_create_missing_table_requires_lease_and_waits_for_active(self):
         table = {"KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],

@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from html import unescape
@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
+from lib import metrics
 from lib.kubernetes import Cluster
 
 from . import require
@@ -180,20 +181,26 @@ def assert_seed(tools: ProbeTools, fixture: dict) -> None:
 
 def metrics_count(tools: ProbeTools, pod: dict, service: str) -> tuple[float, str]:
     """返回单 Pod 上目标业务请求的累计计数与完整指标文本，供验收比较两次采样。"""
-    path = "/metrics" if service == "catalog" else "/actuator/prometheus"
+    path = metrics.metrics_path(service)
     text = service_http(tools, f"http://{pod['status']['podIP']}:8080{path}")
-    matches = []
-    for line in text.splitlines():
-        if line.startswith("#"):
+    counters = metrics.select(metrics.parse_text(text), metrics.request_counter_name(service))
+    if not counters:
+        raise metrics.MetricsError(f"no request counter series for {service}")
+
+    # 新副本在 burst 前可能只有健康检查计数，尚未收到目标路由的请求。
+    target = "/catalog/products" if service == "catalog" else "/carts/{customerId}/items"
+    count = 0.0
+    for sample in counters:
+        if metrics.request_route(sample, service) != target:
             continue
-        if service == "catalog":
-            selected = line.startswith("gin_requests_total{") and "/catalog/products" in line
-        else:
-            selected = (line.startswith("http_server_requests_seconds_count{")
-                        and "/carts/{customerId}/items" in line and 'method="GET"' in line)
-        if selected:
-            matches.append(float(line.split()[-1]))
-    return sum(matches), text
+        labels = sample["labels"]
+        assert isinstance(labels, Mapping)
+        # 仅兼容只带 path、不带 method 的旧 Catalog 样本。
+        legacy = (service == "catalog" and "path" in labels
+                  and not {"route", "url", "uri", "method"}.intersection(labels))
+        if labels.get("method") == "GET" or legacy:
+            count += float(sample["value"])
+    return count, text
 
 
 def burst(tools: ProbeTools, url: str, count: int = 100) -> dict:

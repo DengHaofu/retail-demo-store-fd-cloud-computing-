@@ -183,6 +183,11 @@ def metrics_path(service: str) -> str:
     return METRICS_PATH.get(service, DEFAULT_METRICS_PATH)
 
 
+def request_counter_name(service: str) -> str:
+    """返回服务暴露的 HTTP 请求计数器名，供直接查询与本地筛选共用。"""
+    return "gin_requests_total" if service == "catalog" else "http_server_requests_seconds_count"
+
+
 def scrape_pod(
     cluster: Cluster,
     *,
@@ -213,11 +218,17 @@ def scrape_pod(
     return str(result.get("body", ""))
 
 
-def business_route(sample: Mapping[str, object], service: str) -> bool:
-    """判断一个请求计数样本是否属于业务流量（剔除健康检查与监控抓取）。"""
+def request_route(sample: Mapping[str, object], service: str) -> str:
+    """提取请求路由。Catalog 的 Gin 指标使用 url，Spring 使用 uri。"""
     labels = sample["labels"]
     assert isinstance(labels, Mapping)
-    route = str(labels.get("route", labels.get("uri", "")))
+    keys = ("route", "url", "path", "uri") if service == "catalog" else ("uri", "route")
+    return next((str(labels[key]) for key in keys if key in labels), "")
+
+
+def business_route(sample: Mapping[str, object], service: str) -> bool:
+    """判断一个请求计数样本是否属于业务流量（剔除健康检查与监控抓取）。"""
+    route = request_route(sample, service)
     if service in EXCLUDED_ROUTES:
         return route not in EXCLUDED_ROUTES[service]
     return not any(route.startswith(prefix) for prefix in DEFAULT_EXCLUDED_PREFIXES)
@@ -225,10 +236,7 @@ def business_route(sample: Mapping[str, object], service: str) -> bool:
 
 def request_counter_samples(samples: Sequence[Mapping[str, object]], service: str) -> list[Mapping[str, object]]:
     """从解析后的样本中挑出该服务的业务请求计数序列。"""
-    if service == "catalog":
-        counters = select(samples, "gin_requests_total")
-    else:
-        counters = select(samples, "http_server_requests_seconds_count")
+    counters = select(samples, request_counter_name(service))
     return [sample for sample in counters if business_route(sample, service)]
 
 

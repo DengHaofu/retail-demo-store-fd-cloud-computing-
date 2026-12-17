@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, TypedDict
 
 from lib.config import ConfigError
-from lib.kubernetes import Cluster, effective_requests, quantity, read_resources
+from lib.kubernetes import Cluster, effective_requests, quantity
 
 from . import require
 from .settings import ProjectSettings
@@ -201,12 +201,10 @@ class BudgetSnapshot(TypedDict):
 
 
 def read_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *,
-                read_inventory: Callable = read_resources,
                 on_resources: Callable[[Mapping], object] | None = None) -> BudgetSnapshot:
     """读取预算及实际用量。可将原始账目交给证据回调，预算不足时抛出 ServiceError。"""
     namespace, control_ns = catalog.namespace, settings.control_ns
-    data = read_inventory(kubeconfig=settings.kubeconfig_path, context=settings.context,
-                          namespace=namespace, deployments=catalog.business_services, timeout_seconds=30)
+    data = cluster.read_resources(namespace=namespace, deployments=catalog.business_services)
     if on_resources is not None:
         on_resources(data)
     quota_name = str(catalog.quota["metadata"]["name"])

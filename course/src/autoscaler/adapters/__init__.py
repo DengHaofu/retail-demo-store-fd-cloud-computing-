@@ -20,16 +20,12 @@ from typing import TextIO
 from urllib.parse import quote
 
 from lib.kubernetes import effective_requests, quantity
-from lib.metrics import MetricsError, counter_delta, metrics_path, query, request_total
+from lib.metrics import MetricsError, counter_delta, metrics_path, query, request_counter_name, request_total
 
 from ..ports import DecisionRecorder, MetricsReader, ReplicaExecutor, ResourceReader
 
 ApiRequest = Callable[..., Mapping[str, object]]
 Fetch = Callable[[str, float], str]
-
-# Mirrors lib.metrics.request_counter_samples (T02 口径): which counter carries business requests.
-_COUNTER = {"catalog": "gin_requests_total"}
-_DEFAULT_COUNTER = "http_server_requests_seconds_count"
 
 _DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ms|µs|μs|us|ns|h|m|s)")
 _SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "µs": 1e-6, "μs": 1e-6, "us": 1e-6, "ns": 1e-9}
@@ -151,7 +147,7 @@ class ClusterMetricsReader:
             entry["error"] = "pod has no IP"
             return uid, entry
         result = query(endpoint=f"http://{ip}:{self.port}{metrics_path(service)}",
-                       expression=_COUNTER.get(service, _DEFAULT_COUNTER),
+                       expression=request_counter_name(service),
                        at=at, timeout_seconds=self.timeout, fetch=self.fetch)
         if not result.get("valid"):
             entry["error"] = result.get("error", "scrape failed")

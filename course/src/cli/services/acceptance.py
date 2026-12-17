@@ -7,7 +7,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Literal
 from uuid import uuid4
 
-from lib.kubernetes import Cluster, KubernetesError, quantity, read_resources
+from lib.kubernetes import Cluster, KubernetesError, quantity
 
 from . import OWNER, require
 from .manifests import Catalog
@@ -40,8 +40,7 @@ def _probe_pod(namespace: str, name: str, image: str, cpu: int) -> dict:
 
 
 def probe_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *,
-                 check_write: Callable[[], None], on_pending: Callable[[Mapping], object],
-                 read_inventory: Callable = read_resources) -> dict:
+                 check_write: Callable[[], None], on_pending: Callable[[Mapping], object]) -> dict:
     """验证超配额被拒和单节点不足时 Pending。创建并清理临时 Pod，失锁即停止写入。"""
     namespace = catalog.namespace
     image = settings.cluster_config["images"]["helper"]
@@ -59,8 +58,7 @@ def probe_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, 
     require(cluster.get_optional("pod", rejected_name, namespace) is None, "Rejected Pod must not exist")
 
     # 请求量大于每个工作节点的可用量，仍小于整个命名空间剩余的配额。
-    data = read_inventory(kubeconfig=settings.kubeconfig_path, context=settings.context,
-                          namespace=namespace, deployments=catalog.business_services, timeout_seconds=30)
+    data = cluster.read_resources(namespace=namespace, deployments=catalog.business_services)
     workers = {node["name"] for node in settings.cluster_config["nodes"] if node["role"] == "worker"}
     maximum = max(quantity(node["freeCpuMilli"]) for node in data["nodeResources"] if node["name"] in workers)
     request = int(maximum.to_integral_value(rounding=ROUND_CEILING)) + 1

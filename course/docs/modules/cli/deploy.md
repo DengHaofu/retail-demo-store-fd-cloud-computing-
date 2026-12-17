@@ -75,6 +75,10 @@ python -B -m cli status --check --checks autoscaler
 | `state.py`、`workloads.py` | 读取状态与预算，执行手动伸缩、停机和数据恢复 |
 | `probes.py`、`acceptance.py` | 在调用方明确选择时执行购物、数据持久性、后端重启等探针与验收 |
 
+预算报告和预算探针都通过会话的 `Cluster.read_resources` 获取快照。共享状态验收中的接流探针使用 `lib.metrics` 解析逐 Pod 计数，比较 Service 请求前后 `GET /catalog/products` 和 `GET /carts/{customerId}/items` 各自的增量，并保留原始指标文本。
+
+探针按 `lib.metrics.request_route` 返回的路由和 `method` 精确匹配。仅当旧 Catalog 样本只用 `path` 表示路由且缺少 `method` 时，探针按 GET 处理。新 Pod 已暴露请求计数器但尚无目标路由时，接流前的基线为零。缺少整个请求计数器时验收报错。
+
 部署资产位于 `course/deploy/`。从 [index.json](../../../deploy/index.json) 读取指针，`local.json` 管理本机证据路径。商城的 namespace、配额、业务与后端集合、PVC、镜像和基础副本由 `retail/overlays/local` 渲染结果派生。`control/targets.json` 仅登记伸缩目标，`lab/` 提供控制命名空间、预算、Lease 与 Metrics Server 参数。文件布局和调参方法沿页首的部署配置总纲查询。
 
 [B2 部署目录](../../../deploy/control/autoscaler/) 包含策略参数 `params.json`、单副本模板 `deployment.yaml`、`Dockerfile` 与 `image.lock.json`。CLI 根据源码和镜像输入构建控制器，并在切换前验证身份和预算。
