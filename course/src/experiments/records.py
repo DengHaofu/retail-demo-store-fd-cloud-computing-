@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from lib.storage import iter_jsonl
@@ -17,17 +17,14 @@ RESULT_KINDS: tuple[str, ...] = ("success", "http4xx", "http5xx", "timeout", "co
 
 
 def parse_ts(value: object) -> datetime | None:
-    """解析 ISO 8601 时间戳；``Z`` 后缀按 UTC 处理，空白或非法返回 None。"""
+    """只接受显式标注时区的 ISO 8601 时间戳，避免把本地时间当成 UTC。"""
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
     try:
-        moment = datetime.fromisoformat(text)
+        moment = datetime.fromisoformat(value.strip())
     except ValueError:
         return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo is not None else None
 
 
 def read_rows(records_dir: Path, filename: str, record: str) -> list[dict[str, object]]:

@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock, patch
 
-from experiments import batch
+from experiments import batch, observation
 from experiments.__main__ import main
 from lib.storage import append_jsonl, read_json, write_json_atomic
 
@@ -17,6 +17,15 @@ from lib.storage import append_jsonl, read_json, write_json_atomic
 def window(start, end, valid=True):
     return {"start": f"2026-01-01T00:00:{start:02d}Z",
             "end": f"2026-01-01T00:00:{end:02d}Z", "valid": valid}
+
+
+class IntervalTest(unittest.TestCase):
+    def test_naive_boundary_cannot_count_as_utc_coverage(self):
+        for key in ("start", "end"):
+            bounds = window(0, 5)
+            bounds[key] = bounds[key].removesuffix("Z")
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "UTC"):
+                observation.interval({"window": bounds})
 
 
 class ObservationTest(unittest.TestCase):

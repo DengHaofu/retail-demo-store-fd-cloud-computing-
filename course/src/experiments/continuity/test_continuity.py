@@ -8,6 +8,53 @@ from experiments import continuity
 
 
 class ContinuityAnalyzeTest(unittest.TestCase):
+    def test_c1_and_c2_have_separate_trigger_windows_and_adjacent_totals(self):
+        def ts(second):
+            return f"2026-01-01T00:00:{second:02d}Z"
+
+        def scale(second, old, new):
+            return {"record": "events", "category": "scaling", "source": "scale",
+                    "service": "carts", "at": ts(second), "from": old, "to": new}
+
+        events = [scale(32, 2, 1), scale(10, 1, 2),
+                  {"record": "events", "category": "scaling", "source": "kubernetes",
+                   "service": "carts", "ts": ts(11)},
+                  {"record": "events", "category": "podLifecycle",
+                   "service": "catalog", "ts": ts(12), "podUid": "another-service"}]
+        rows = [{"record": "load", "windowIndex": i, "issued": 10, "completed": 10,
+                 "window": {"start": ts(i * 10), "end": ts(i * 10 + 10), "valid": True},
+                 "results": {"timeout": int(i == 3)}, "latencyMs": {"p95": i + 50}}
+                for i in range(5)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, data in (("events", events), ("load", rows)):
+                (root / f"{name}.jsonl").write_text(
+                    "".join(json.dumps(row) + "\n" for row in data), encoding="utf-8")
+            result = continuity.analyze(root)
+        up, down = result["transitions"]
+        self.assertEqual(result["lifecycleCount"], 0)
+        self.assertEqual(result["trigger"], up["trigger"])
+        self.assertEqual(up["window"]["windowIndex"], 1)
+        self.assertEqual(up["before"]["windows"], 1)
+        self.assertEqual(up["after"]["windows"], 1)
+        self.assertEqual(up["after"]["failures"], 0)
+        self.assertEqual(up["after"], down["before"])
+        self.assertEqual(down["window"]["results"]["timeout"], 1)
+        self.assertEqual(down["window"]["latencyMs"]["p95"], 53)
+        self.assertEqual(down["after"]["windows"], 1)
+
+    def test_bad_boundary_is_retained_but_cannot_be_attributed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._records(directory)
+            path = root / "load.jsonl"
+            path.write_text(path.read_text(encoding="utf-8").replace(
+                "2026-01-01T00:00:15+00:00", "bad"), encoding="utf-8")
+            result = continuity.analyze(root)
+        self.assertIsNone(result["before"])
+        self.assertEqual(result["windows"][0]["end"], "bad")
+        self.assertIsNone(result["transitions"][0]["window"])
+
     def _records(self, directory):
         root = Path(directory)
         load = [

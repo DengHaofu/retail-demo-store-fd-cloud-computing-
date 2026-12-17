@@ -116,63 +116,68 @@ def analyze(
     if not load_rows:
         raise ValueError(f"No load records in {root}")
 
-    trigger = _pick_trigger(events, service=service)
-    moment = trigger_at or _trigger_moment(trigger)
+    candidates = [row for row in events if row.get("category") == "scaling"
+                  and (service is None or row.get("service") == service)]
+    # 同一服务以手动触发为准，避免把 observe 稍晚记录的变化重复计为一次触发。
+    manual = [row for row in candidates if row.get("source") == "scale"]
+    triggers = manual or candidates
+    if service is None and triggers:
+        service = triggers[0].get("service")
+    triggers = [row for row in triggers if row.get("service") == service]
+    if trigger_at is not None:
+        if trigger_at.tzinfo is None:
+            raise ValueError("trigger_at requires an explicit timezone")
+        timeline = [(trigger_at, triggers[0] if triggers else None)]
+    else:
+        timeline = [(at, row) for row in triggers if (at := _trigger_moment(row)) is not None]
+        timeline.sort(key=lambda pair: pair[0])
+
     windows = [load_window(row) for row in load_rows]
-    if moment is None:
+    result = {"recordsDir": str(root), "service": service, "windows": windows}
+    if not timeline:
         return {
-            "recordsDir": str(root),
-            "trigger": trigger,
-            "triggerAt": None,
-            "before": None,
-            "after": None,
+            **result, "transitions": [],
+            "trigger": triggers[0] if triggers else None,
+            "triggerAt": None, "before": None, "after": None,
             "note": "no trigger time available; windows not attributed",
-            "windows": windows,
         }
 
-    before = [item for item in windows if item["end"] and parse_ts(item["end"]) <= moment]
-    after = [item for item in windows if item["start"] and parse_ts(item["start"]) >= moment]
+    intervals = []
+    for item in windows:
+        start, end = parse_ts(item["start"]), parse_ts(item["end"])
+        if start is not None and end is not None and start < end:
+            intervals.append((start, end, item))
+
+    transitions = []
+    for i, (moment, trigger) in enumerate(timeline):
+        previous = timeline[i - 1][0] if i else None
+        following = timeline[i + 1][0] if i + 1 < len(timeline) else None
+        # [start, end) 命中触发的窗口单列。前后只合计相邻触发间的完整窗口。
+        before = [item for start, end, item in intervals
+                  if end <= moment and (previous is None or start > previous)]
+        after = [item for start, end, item in intervals
+                 if start > moment and (following is None or end <= following)]
+        current = next((item for start, end, item in intervals if start <= moment < end), None)
+        transitions.append({
+            "trigger": trigger, "triggerAt": moment.isoformat(), "window": current,
+            "before": _aggregate(before), "after": _aggregate(after),
+        })
+
     lifecycle = [
         {"ts": row.get("ts"), "reason": row.get("reason"),
          "pod": row.get("pod"), "podUid": row.get("podUid"), "service": row.get("service")}
         for row in events
-        if row.get("category") == "podLifecycle"
-        and (service is None or row.get("service") == service)
+        if row.get("category") == "podLifecycle" and row.get("service") == service
     ]
+    # 保留原有单触发入口，完整时间线见 transitions。
+    first = transitions[0]
     return {
-        "recordsDir": str(root),
-        "trigger": trigger,
-        "triggerAt": moment.isoformat(),
-        "before": _aggregate(before),
-        "after": _aggregate(after),
-        "lifecycle": lifecycle,
-        "lifecycleCount": len(lifecycle),
-        "windows": windows,
+        **result, "transitions": transitions,
+        "trigger": first["trigger"], "triggerAt": first["triggerAt"],
+        "before": first["before"], "after": first["after"],
+        "lifecycle": lifecycle, "lifecycleCount": len(lifecycle),
         "attribution": "window-level only; no per-request inference",
     }
-
-
-def _pick_trigger(
-    events: list[Mapping[str, object]],
-    *,
-    service: str | None = None,
-) -> Mapping[str, object] | None:
-    """挑一条伸缩触发事件作为触发时刻来源。
-
-    优先手动触发（``source=scale``，字段是 ``at``）：它是真正的操作时刻；
-    没有手动触发时退回观测到的伸缩记录（字段是 ``ts``）。指定 ``service``
-    时只在该服务的记录里挑；该服务没有任何触发记录时返回 ``None``（未归因），
-    不回退到其他服务的触发，避免跨服务误归因。
-    """
-    candidates = [row for row in events if row.get("category") == "scaling"]
-    if service:
-        candidates = [row for row in candidates if row.get("service") == service]
-    if not candidates:
-        return None
-    manual = [row for row in candidates if row.get("source") == "scale"]
-    if manual:
-        return manual[0]
-    return candidates[0]
 
 
 def _trigger_moment(trigger: Mapping[str, object] | None) -> datetime | None:
