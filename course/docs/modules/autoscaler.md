@@ -12,7 +12,7 @@
 | [core](../../src/autoscaler/core/) | 接收时间、历史与观测，输出副本意图。纯决策不读取网络、文件或系统时钟 |
 | [ports](../../src/autoscaler/ports/) | 定义 `MetricsReader`、`ResourceReader`、`ReplicaExecutor`、`DecisionRecorder` 四个协议 |
 | [controller](../../src/autoscaler/controller/) | 串行执行协调循环，管理历史状态和停止保护 |
-| [adapters](../../src/autoscaler/adapters/) | 通过 `lib` 实现端口协议 |
+| [adapters](../../src/autoscaler/adapters/) | 通过 `lib.kubernetes.incluster` 访问集群 API，通过 `lib.metrics` 获取各服务的计数器名并汇总逐 Pod 业务请求 |
 | [api](../../src/autoscaler/api/) | 只读快照接口 `/healthz`、`/readyz`、`/status` 和 `/metrics` |
 
 ## 一个决策周期
