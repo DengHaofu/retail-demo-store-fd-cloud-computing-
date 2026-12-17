@@ -1,0 +1,29 @@
+# CLI 查询与事件
+
+[CLI 契约](../cli.md) · [源码](../../../src/cli/commands/query/)
+
+服务、Pod 与事件查询均已实现。命令通过 `services.runtime.Session` 组装只读会话，直接查询集群或读取显式指定的记录目录，无需启动后台服务。
+
+| 命令 | 返回内容 | 实现 |
+| --- | --- | --- |
+| `query services [--records-dir <目录>]…` | 模式、期望/实际/就绪副本、endpoint 数和窗口指标 | `services.py` |
+| `query pods --service <名>` | Pod UID、所在节点、状态、就绪情况和逐 Pod 请求计数 | `pods.py` |
+| `events [--since <时段>] [--service <名>] [--records-dir <目录>]…` | 伸缩触发、Pod 生命周期、控制器决策、异常 | `events.py` |
+
+## 读取示例
+
+在 `course/src` 下选择所需查询。`events` 是顶层命令。
+
+```powershell
+python -B -m cli query services
+python -B -m cli query pods --service carts
+python -B -m cli events --since 10m
+python -B -m cli query services --records-dir ../.evidence/experiments/E01/records
+python -B -m cli events --service catalog --records-dir ../.evidence/experiments/E01/records
+```
+
+## 记录范围
+
+- `--records-dir` 可重复。CLI 只读取调用方列出的目录，不自行搜索其他运行。
+- 服务窗口取各服务最近一条有效的 `cluster` 记录。未指定记录目录时 `window=null`。
+- 事件查询默认只看集群实时事件。指定目录后合并其中的 `events.jsonl`，按来源、对象、原因与时间去重。`--since` 支持 `300s`、`10m`、`2h` 等时段。
