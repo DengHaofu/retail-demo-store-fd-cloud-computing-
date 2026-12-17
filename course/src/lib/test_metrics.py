@@ -63,6 +63,20 @@ class BusinessRouteTest(unittest.TestCase):
         samples = metrics.parse_text(CARTS_TEXT)
         self.assertEqual(metrics.request_total(samples, "carts"), 67.0)
 
+    def test_business_counter_zero_is_valid_but_health_only_is_missing(self):
+        for service, counter, labels, health in (
+            ("catalog", "gin_requests_total", 'path="/catalog/products"', 'path="/health"'),
+            ("catalog", "gin_requests_total", 'url="/catalog/products"', 'url="/health"'),
+            ("carts", "http_server_requests_seconds_count", 'uri="/carts/{customerId}/items"', 'uri="/actuator/health"'),
+        ):
+            with self.subTest(service=service):
+                self.assertEqual(metrics.request_counter_name(service), counter)
+                samples = metrics.parse_text(f"{counter}{{{health}}} 99\n{counter}{{{labels}}} 0 1230000")
+                self.assertEqual(samples[-1]["timestampMs"], 1230000)
+                self.assertEqual(metrics.request_total(samples, service), 0)
+                with self.assertRaises(metrics.MetricsError):
+                    metrics.request_total(samples[:1], service)
+
 
 class CounterDeltaTest(unittest.TestCase):
     def test_delta_and_total(self):
