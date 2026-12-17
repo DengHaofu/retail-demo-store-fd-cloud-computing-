@@ -125,6 +125,37 @@ class BudgetTest(unittest.TestCase):
     QUOTA = {"hardCpuMilli": 1000, "hardMemoryMi": 10000, "usedCpuMilli": 512, "usedMemoryMi": 768,
              "targetUsedCpuMilli": 512, "targetUsedMemoryMi": 768}
 
+    def test_reclaim_respects_missing_stale_and_partial_metrics(self):
+        node = {"name": "w1", "freeCpuMilli": 0, "freeMemoryMi": 0,
+                "targetCpuMilli": 1024, "targetMemoryMi": 1792}
+        quota = dict(self.QUOTA, hardCpuMilli=1024, usedCpuMilli=1024, targetUsedCpuMilli=1024)
+        stale = sig(1, at=NOW - timedelta(seconds=100))
+        cases = {
+            "missing": {"catalog": metrics(180, 1)["catalog"]},
+            "stale": metrics(180, stale, carts_cpu=stale),
+            "partial": metrics(180, 1, carts_cpu={"valid": False}),
+        }
+        for case, sample in cases.items():
+            for limit in ({"nodes": [node]}, {"quota": quota}):
+                with self.subTest(case=case, limit=next(iter(limit))):
+                    out = run(sample, resources(svc(1), svc(3, memory=512), **limit))
+                    self.assertFalse(out["services"]["carts"]["metricsComplete"])
+                    self.assertEqual(out["changes"], {})
+                    self.assertEqual(out["budget"]["fairShare"], {"catalog": 1, "carts": 3})
+                    self.assertEqual(out["services"]["catalog"]["budget"]["unmetReplicas"], 3)
+
+    def test_budget_pressure_cannot_cancel_scale_down_stabilization(self):
+        quota = dict(self.QUOTA, hardCpuMilli=1024, usedCpuMilli=1024, targetUsedCpuMilli=1024)
+        state = resources(svc(1), svc(3), quota=quota)
+        first = run(metrics(180, 1), state, history={})
+        self.assertEqual(first["changes"], {})
+        self.assertEqual(first["services"]["carts"]["want"], 3)
+        later = NOW + timedelta(seconds=61)
+        fresh = {name: {"qps": sig(qps, at=later), "cpu": sig(1, at=later)}
+                 for name, qps in (("catalog", 180), ("carts", 1))}
+        self.assertEqual(run(fresh, state, history=first["history"], now=later)["changes"],
+                         {"carts": 2})
+
     def test_quota_conflict_reports_unmet_and_is_deterministic(self):
         r = resources(svc(1), svc(1, memory=512), quota=self.QUOTA)
         m = metrics(200, 120)  # both want 4 (raw 4.0 each)

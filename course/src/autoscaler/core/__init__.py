@@ -7,7 +7,7 @@ Decision pipeline for one cycle (see explanation.md):
 
 1. demand     per service: QPS / CPU signals -> raw replica need -> candidate
 2. stabilize  per service: scale-down stabilization window (HPA-like)  -> want
-3. fair share joint:       minimums first, then one replica at a time to the
+3. fair share joint:       minimums and protected replicas first, then one replica at a time to the
                            service under highest pressure, inside the budget
                            (quota + per-node placement)                 -> fair
 4. final      joint:       scale-downs limited by step; scale-ups limited by
@@ -430,13 +430,24 @@ def decide(
     decisions: dict[str, dict[str, object]] = {}
     new_history: dict[str, object] = {}
     want: dict[str, int] = {}
+    floors: dict[str, int] = {}
     load: dict[str, float] = {}
     for service in policy.services:
         state = states[service.name]
         sample = metrics.get(service.name)
         demand = _demand(policy, service, state, sample if isinstance(sample, Mapping) else {}, now)
-        wanted, entry, reasons = _stabilize(policy, state, int(demand["candidate"]),  # type: ignore[arg-type]
+        candidate = int(demand["candidate"])  # type: ignore[arg-type]
+        wanted, entry, reasons = _stabilize(policy, state, candidate,
                                             history.get(service.name), now)
+        # 在分配共享预算前扣除受保护的副本，避免把不可回收的资源分给其他服务。
+        floor = service.min_replicas
+        if not demand["metricsComplete"]:
+            floor = max(floor, state.desired)
+            wanted = max(wanted, floor)
+            reasons.append(f"incomplete metrics: protect {floor} replicas from budget reclaim")
+        elif wanted > candidate:
+            floor = wanted  # 稳定窗口仍生效，不能通过预算回收提前缩容。
+        floors[service.name] = floor
         new_history[service.name] = entry
         want[service.name] = wanted
         load[service.name] = float(demand["raw"]) if demand["raw"] is not None else float(wanted)  # type: ignore[arg-type]
@@ -453,16 +464,16 @@ def decide(
     # Step 3: fair share inside the whole budget available to the target services
     # (current free space + what the target pods themselves occupy).
     total = _Space(_nodes(resources, include_targets=True), _quota(resources, include_targets=True))
-    minimums = {}
     for service in policy.services:
         state = states[service.name]
-        for _ in range(service.min_replicas):
+        for index in range(floors[service.name]):
             blocked = total.place(state.pod_cpu, state.pod_memory)
             if blocked:
+                kind = "minimum" if index < service.min_replicas else "protected"
                 decisions[service.name]["reasons"].append(  # type: ignore[union-attr]
-                    f"minimum replicas exceed budget ({blocked}); minimum kept anyway")
-        minimums[service.name] = service.min_replicas
-    fair, fair_limited = _water_fill(policy, total, states, minimums, want, load)
+                    f"{kind} replicas exceed budget ({blocked}); {kind} kept anyway")
+                break
+    fair, fair_limited = _water_fill(policy, total, states, floors, want, load)
 
     # Step 4: what can be started *now*. Space promised to pods that are not running
     # yet (pending or not created) is reserved first; space of pods that are still
