@@ -131,6 +131,26 @@ class MetricsReaderTest(unittest.TestCase):
         self.assertEqual(cpu["value"], 120)
         self.assertEqual((cpu["at"], cpu["windowSeconds"]), (stamp, 12))
 
+    def test_cpu_window_uses_metrics_api_duration_units(self):
+        row = self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]["items"][0]
+        for window, seconds in (("484ms", 0.484), ("15.2s", 15.2), ("1m2.5s", 62.5),
+                                ("850µs", 0.00085), ("1h0m0s", 3600), ("700ns", 7e-7)):
+            with self.subTest(window=window):
+                row["window"] = window
+                cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]
+                self.assertTrue(cpu["valid"])
+                self.assertAlmostEqual(cpu["windowSeconds"], seconds)
+
+    def test_unknown_window_does_not_invent_a_duration_or_discard_cpu(self):
+        row = self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]["items"][0]
+        for window in (None, "", "15s?", "invalid", "-1s"):
+            with self.subTest(window=window):
+                row["window"] = window
+                cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]
+                self.assertTrue(cpu["valid"])
+                self.assertEqual(cpu["value"], 120.0)
+                self.assertIsNone(cpu["windowSeconds"])
+
     def test_metrics_api_down_is_invalid(self):
         del self.api.routes[f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"]
         cpu = self.reader.read(["catalog"], at=NOW)["catalog"]["cpu"]

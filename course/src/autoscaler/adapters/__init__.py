@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import re
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +30,24 @@ Fetch = Callable[[str, float], str]
 # Mirrors lib.metrics.request_counter_samples (T02 口径): which counter carries business requests.
 _COUNTER = {"catalog": "gin_requests_total"}
 _DEFAULT_COUNTER = "http_server_requests_seconds_count"
+
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ms|µs|μs|us|ns|h|m|s)")
+_SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "µs": 1e-6, "μs": 1e-6, "us": 1e-6, "ns": 1e-9}
+
+
+def _window_seconds(window: object) -> float | None:
+    """PodMetrics.window 是 Go 时长，例如 484ms、15.2s 或 1m2.5s。"""
+    if not isinstance(window, str) or not window:
+        return None
+    pos = 0
+    seconds = 0.0
+    while pos < len(window):
+        part = _DURATION_PART.match(window, pos)
+        if part is None:
+            return None
+        seconds += float(part[1]) * _SECONDS[part[2]]
+        pos = part.end()
+    return seconds if math.isfinite(seconds) else None
 
 
 def utc_now() -> datetime:
@@ -193,10 +212,9 @@ class ClusterMetricsReader:
                         "reason": f"partial: invalid CPU sample for {name}: {exc}"}
             samples.append((stamp, sum(values), item.get("window")))
         oldest, _, duration = min(samples, key=lambda sample: sample[0])
-        window = str(duration).removesuffix("s")
         return {"value": sum(value for _, value, _ in samples), "valid": True,
                 "at": oldest.astimezone(timezone.utc).isoformat(),
-                "windowSeconds": float(window) if window.replace(".", "", 1).isdigit() else None}
+                "windowSeconds": _window_seconds(duration)}
 
     def read(self, services: Sequence[str], *, at: datetime) -> Mapping[str, object]:
         usage_error = None
