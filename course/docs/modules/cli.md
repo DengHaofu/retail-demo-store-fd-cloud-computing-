@@ -16,20 +16,27 @@
 ```mermaid
 flowchart TB
     A["入口 cli.__main__ / output"] --> B["命令 cli.commands：deploy / query / observe / load"]
-    B --> C["服务 cli.services：settings / runtime / manifests / state / events / records"]
+    B --> C["服务 cli.services：部署与平台、查询、采样、压测"]
     C --> D["技术 lib：kubernetes / metrics / config / storage"]
+    B -->|运行记录| D
 ```
 
-[commands/](../../src/cli/commands/) 的子包各自负责命令流程。共享规则下沉到 [services/](../../src/cli/services/)，服务层不反向导入命令。
+[commands/](../../src/cli/commands/) 的各命令组独立编排一次用例，选择可选步骤，管理前台循环、信号和证据。[services/](../../src/cli/services/) 负责取数、业务判断、执行与复核，可调用 Lib。服务不导入命令，不接收 `DeployContext` 或命令行参数对象，不输出 CLI 结果。写操作在关键步骤前通过回调复核 Lease。
 
 | 服务 | 职责 |
 | --- | --- |
 | `settings.py` | 项目配置的唯一解析入口，按需读取部署索引指向的配置 |
 | `runtime.py` | 通过 `Session` 统一组装公共依赖，每次命令复用一份 `ProjectSettings` 和一个 `Cluster` |
-| `manifests.py` | 渲染清单、生成资源目录、派生 namespace。只读命令使用 `overlay_namespace`，部署流程用渲染结果校验 |
-| `state.py` | 判断实时副本控制模式，单独处理部署恢复与失败阶段 |
-| `events.py` | 转换和合并 Kubernetes 事件、Pod 生命周期和控制器决策，采集由观测命令执行 |
-| `records.py` | 汇总一次运行的记录并展示路径，不检索其他运行 |
+| [images](../../src/cli/services/images.py) | `prepare_images` 核验节点镜像后更新商城锁，仅在需要 B2 时准备控制器镜像 |
+| [manifests](../../src/cli/services/manifests.py) | `render_manifest` 从同一份商城目录派生固定基线、目标对象和部署身份，不写集群 |
+| [state](../../src/cli/services/state.py) | `read_status` 和 `read_budget` 只读现场，区分控制权、操作阶段、配额、预留、请求与用量 |
+| [rollout](../../src/cli/services/rollout/) | `plan_deployment` 决定安装、重建、切换或复用，`apply_deployment` 复核计划并执行，`verify_deployment` 核验部署 |
+| [workloads](../../src/cli/services/workloads.py) | `scale_service` 保留伸缩触发证据，`stop_workloads` 保留数据，`reset_business_data` 校验卷并清理业务数据 |
+| [views](../../src/cli/services/views.py) | `query_services`、`query_pods`、`query_events` 查询实时视图，只从显式指定的目录补充记录 |
+| [sampling](../../src/cli/services/sampling.py) | `start_sampling` 建立事件基线，`Sampler.sample` 维护单次运行内的指标差分、Pod UID 和事件去重 |
+| [load](../../src/cli/services/load.py) | `prepare_load` 校验计划并定位执行器，`LoadRun.run_next` 执行单窗，`LoadRun.summarize` 只读核验负载记录 |
+| [events](../../src/cli/services/events.py) | 转换 Kubernetes 事件、Pod 生命周期和控制器决策 |
+| [records](../../src/cli/services/records.py) | `summarize` 汇总一次运行的记录并写入摘要，不检索其他运行 |
 
 - `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。
 - 部署命令组由 `DeployContext` 持有本次命令的 `Session`。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。普通 `status` 也保留诊断证据，只有变更操作才需要获取锁。

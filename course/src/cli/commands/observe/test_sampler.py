@@ -1,54 +1,61 @@
-"""cli.commands.observe.sampler 的离线测试：预算窗口有效性，不访问集群。"""
+"""前台命令的信号收尾、基线失败和单一写入者验证。"""
+import io
+import json
+import signal
+import tempfile
 import unittest
-from unittest import mock
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from cli.commands.observe import sampler
+from lib.storage import read_json, read_jsonl
 
-
-class _Cluster:
-    def nodes(self):
-        return [{
-            "metadata": {"name": "node-1"},
-            "status": {"allocatable": {"cpu": "1", "memory": "1Gi"}},
-        }]
-
-    def get(self, resource, **kwargs):  # noqa: ARG002
-        return {"items": []}
+from cli.services import sampling
+from . import sampler
 
 
-class _Session:
-    namespace = "retail-dev"
-    cluster = _Cluster()
+class ObserveCommandTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.records = Path(tmp.name) / "records"
+        self.handlers = {}
+        session = patch.object(sampler, "Session")
+        signals = patch.object(signal, "signal", side_effect=self.handlers.__setitem__)
+        session.start()
+        signals.start()
+        self.addCleanup(session.stop)
+        self.addCleanup(signals.stop)
 
+    def invoke(self):
+        stream = io.StringIO()
+        with redirect_stdout(stream), redirect_stderr(io.StringIO()):
+            code = sampler.run(records_dir=self.records)
+        return code, json.loads(stream.getvalue())
 
-class BudgetValidityTest(unittest.TestCase):
-    def test_first_window_is_invalid_even_with_usage(self):
-        with mock.patch.object(sampler.metrics, "node_usage",
-                               return_value={"node-1": {"cpuMilli": 10, "memoryMi": 20}}):
-            budget = sampler._budget(_Session(), first_window=True)
-        validity = budget["windowValidity"]
-        self.assertFalse(validity["valid"])
-        self.assertFalse(validity["partial"])
-        self.assertEqual(validity["reason"], sampler.FIRST_WINDOW_REASON)
+    def test_failed_baseline_does_not_emit_success_or_records(self):
+        with patch.object(sampling, "start_sampling", side_effect=sampling.BaselineError("unavailable")):
+            code, payload = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["error"]["code"], "baseline_failed")
+        self.assertFalse(self.records.exists())
 
-    def test_subsequent_window_with_usage_is_valid(self):
-        with mock.patch.object(sampler.metrics, "node_usage",
-                               return_value={"node-1": {"cpuMilli": 10, "memoryMi": 20}}):
-            budget = sampler._budget(_Session(), first_window=False)
-        validity = budget["windowValidity"]
-        self.assertTrue(validity["valid"])
-        self.assertFalse(validity["partial"])
-        self.assertIsNone(validity["reason"])
+    def test_stop_finishes_current_batch_and_writes_summary(self):
+        batch = sampling.SampleBatch([{"record": "cluster", "kind": "budget"}],
+                                     [{"record": "events", "category": "scaling"}])
 
-    def test_usage_error_is_invalid_and_partial(self):
-        with mock.patch.object(sampler.metrics, "node_usage",
-                               side_effect=RuntimeError("metrics down")):
-            budget = sampler._budget(_Session(), first_window=False)
-        validity = budget["windowValidity"]
-        self.assertFalse(validity["valid"])
-        self.assertTrue(validity["partial"])
-        self.assertIn("metrics-server", validity["reason"])
+        def sample():
+            self.handlers[signal.SIGINT](signal.SIGINT, None)
+            return batch
 
-
-if __name__ == "__main__":
-    unittest.main()
+        instance = Mock(interval=15)
+        instance.sample.side_effect = sample
+        with patch.object(sampling, "start_sampling", return_value=instance):
+            code, payload = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["command"], "observe")
+        self.assertEqual(payload["samples"], 1)
+        self.assertEqual(payload["summary"], read_json(self.records / "summary.json"))
+        self.assertEqual(read_jsonl(self.records / "cluster.jsonl"), batch.cluster)
+        self.assertEqual(read_jsonl(self.records / "events.jsonl"), batch.events)
+        self.assertFalse((self.records / "load.jsonl").exists())

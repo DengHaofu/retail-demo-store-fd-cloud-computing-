@@ -1,17 +1,24 @@
 """cli 命令面与输出契约的离线测试；不访问集群，不读写证据目录。"""
 
+import ast
 import contextlib
 import io
 import json
 import tempfile
 import unittest
+from importlib.util import resolve_name
 from pathlib import Path
 from unittest import mock
 
 from lib.config import ConfigError
 
 from cli import output
-from cli.__main__ import main
+from cli.__main__ import build_parser, main
+from cli.commands.deploy import deploy, restore, scale, status, stop
+from cli.commands.load import runner
+from cli.commands.observe import sampler
+from cli.commands.query import events, pods, services
+from cli.services import images, manifests, rollout, workloads
 
 
 class CliContractTest(unittest.TestCase):
@@ -23,18 +30,127 @@ class CliContractTest(unittest.TestCase):
             code = main(argv)
         return code, stdout.getvalue()
 
-    def test_unknown_command_exits_usage(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as caught:
-                main(["unknown"])
-        self.assertEqual(caught.exception.code, 2)
+    def mock_commands(self):
+        """替换所有命令，防止分派错误时误操作集群。"""
+        commands = {
+            "deploy": deploy, "status": status, "stop": stop, "restore": restore, "scale": scale,
+            "query services": services, "query pods": pods, "events": events,
+            "observe": sampler, "load run": runner,
+        }
+        return {
+            name: self.enterContext(mock.patch.object(module, "run", autospec=True))
+            for name, module in commands.items()
+        }
+
+    def test_dispatch_and_runtime_error_contract(self):
+        handlers = self.mock_commands()
+        for name, handler in handlers.items():
+            handler.side_effect = RuntimeError(f"模拟失败 {name}")
+
+        dirs = [Path("a"), Path("b")]
+        cases = (
+            ("deploy", "", dict(mode="fixed", smoke=False)),
+            ("deploy", "--smoke", dict(mode="fixed", smoke=True)),
+            ("deploy", "fixed", dict(mode="fixed", smoke=False)),
+            ("deploy", "hpa --smoke", dict(mode="hpa", smoke=True)),
+            ("deploy", "autoscaler", dict(mode="autoscaler", smoke=False)),
+            ("status", "", dict(check=False, checks=None)),
+            ("status", "--checks budget", dict(check=False, checks=["budget"])),
+            ("status", "--check", dict(check=True, checks=None)),
+            ("status", "--check --checks shared,persistence", dict(check=True, checks=["shared", "persistence"])),
+            ("status", "--check --checks autoscaler", dict(check=True, checks=["autoscaler"])),
+            ("status", "--check --checks restart-desktop", dict(check=True, checks=["restart-desktop"])),
+            ("stop", "", {}),
+            ("restore", "", {}),
+            ("scale", "--service carts --replicas 0", dict(service="carts", replicas=0)),
+            ("scale", "--replicas 2 --service catalog", dict(service="catalog", replicas=2)),
+            ("query services", "", dict(records_dirs=[])),
+            ("query services", "--records-dir a --records-dir b", dict(records_dirs=dirs)),
+            ("query pods", "--service carts", dict(service="carts")),
+            ("events", "", dict(since=None, service=None, records_dirs=[])),
+            ("events", "--since 10m --service carts --records-dir a --records-dir b",
+             dict(since="10m", service="carts", records_dirs=dirs)),
+            ("observe", "--records-dir a", dict(records_dir=Path("a"), duration=None)),
+            ("observe", "--duration 30 --records-dir a", dict(records_dir=Path("a"), duration=30)),
+            ("load run", "--plan p.json --records-dir a", dict(plan=Path("p.json"), records_dir=Path("a"))),
+        )
+        for command, args, expected in cases:
+            with self.subTest(command=command, args=args):
+                handlers[command].reset_mock()
+                code, stdout = self.run_cli(*command.split(), *args.split())
+                handlers[command].assert_called_once_with(**expected)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(stdout), {
+                    "schemaVersion": 1, "command": command, "ok": False,
+                    "error": {"code": "runtime", "stage": command, "message": f"模拟失败 {command}"},
+                })
+
+    def test_invalid_syntax_exits_usage(self):
+        parser = build_parser()
+        for line in (
+            "", "unknown", "deploy B0", "deploy other", "deploy --mode hpa", "deploy hpa fixed",
+            "status --checks", "stop --force", "restore --smoke", "scale", "scale --service carts",
+            "scale --replicas 2", "scale --service carts --replicas abc", "query", "query pods",
+            "query events", "query services --records-dir", "events --since", "observe",
+            "observe --records-dir a --duration abc", "load", "load run --plan p.json",
+            "load run --records-dir a",
+        ):
+            with self.subTest(argv=line), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    parser.parse_args(line.split())
+                self.assertEqual(caught.exception.code, 2)
+
+    def mock_environment(self):
+        env = self.enterContext(mock.patch("cli.commands.deploy.DeployContext")).return_value
+        env.docker_run.return_value = '[["driver-type","io.containerd.snapshotter.v1"]]'
+        env.evidence_rel.return_value = "course/.evidence/test"
+        env.state.return_value = {}
+        return env
+
+    def test_deploy_identity_survives_cli_serialization(self):
+        """实验清单读取部署结果中的身份和预算，控制器身份单独保留。"""
+        self.mock_environment()
+        identity = {
+            "mode": "autoscaler", "version": "v1", "digest": "sha256:app",
+            "paramsSha256": "params", "manifestSha256": "manifest",
+            "controllerConfigSha256": "config", "controllerImageDigest": "sha256:controller",
+        }
+        budget = {"businessQuota": {}, "controlReserved": {}, "nodeResources": []}
+        result = rollout.DeploymentResult(identity=identity, verification={"mode": "autoscaler"})
+        with (
+            mock.patch.object(images, "prepare_images", return_value={"images": []}),
+            mock.patch.object(manifests, "render_manifest"),
+            mock.patch.object(rollout, "read_current", return_value=rollout.Current("missing", {})),
+            mock.patch.object(rollout, "apply_deployment", return_value=result),
+            mock.patch.object(status, "budget_snapshot", return_value=budget),
+        ):
+            code, stdout = self.run_cli("deploy", "autoscaler")
+        self.assertEqual(code, 0, stdout)
+        payload = json.loads(stdout)
+        self.assertEqual({key: payload[key] for key in identity}, identity)
+        self.assertEqual(payload["budget"], budget)
+        self.assertEqual((payload["schemaVersion"], payload["command"], payload["ok"]), (1, "deploy", True))
+
+    def test_scale_trigger_survives_cli_serialization(self):
+        """连续性实验从 stdout 顶层归档手动伸缩的触发消息和 Pod UID。"""
+        self.mock_environment()
+        scale_result = {
+            "service": "carts", "from": 1, "to": 2, "ready": 2, "pods": ["uid1", "uid2"],
+            "trigger": {"service": "carts", "from": 1, "to": 2, "at": "2026-12-01T00:00:00Z"},
+        }
+        with mock.patch.object(workloads, "scale_service", return_value=scale_result):
+            code, stdout = self.run_cli("scale", "--service", "carts", "--replicas", "2")
+        self.assertEqual(code, 0, stdout)
+        payload = json.loads(stdout)
+        self.assertEqual({key: payload[key] for key in scale_result}, scale_result)
+        self.assertEqual((payload["schemaVersion"], payload["command"], payload["ok"]), (1, "scale", True))
 
     def test_query_uses_overlay_without_deployment_side_effects(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "kustomization.yaml").write_text("namespace: query-only\n", encoding="utf-8")
         with (mock.patch("cli.services.runtime.ProjectSettings") as projects,
               mock.patch("cli.services.runtime.Cluster") as clients,
-              mock.patch("cli.commands.deploy.guard.OperationLock") as lock,
+              mock.patch("cli.services.guard.OperationLock") as lock,
               mock.patch.object(Path, "mkdir") as mkdir):
             settings = projects.return_value
             settings.overlay = root
@@ -107,12 +223,6 @@ class CliContractTest(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "usage")
 
-    def test_observe_requires_records_dir(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as caught:
-                main(["observe"])
-        self.assertEqual(caught.exception.code, 2)
-
     def test_load_run_with_missing_plan_is_usage_error(self):
         code, stdout = self.run_cli("load", "run", "--plan", "plans/definitely-missing.json",
                                     "--records-dir", "x")
@@ -144,11 +254,33 @@ class CliContractTest(unittest.TestCase):
         for mode in ("fixed", "hpa", "autoscaler"):
             self.assertIn(mode, text)
 
-    def test_scale_requires_service_and_replicas(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as caught:
-                main(["scale"])
-        self.assertEqual(caught.exception.code, 2)
+
+class LayerImportsTest(unittest.TestCase):
+    def test_import_direction_and_command_isolation(self):
+        """同时检查模块级与函数内的绝对、相对导入，允许业务层使用 Lib。"""
+        root = Path(__file__).parent
+        for layer in ("commands", "services"):
+            for path in (root / layer).rglob("*.py"):
+                if path.name.startswith("test_"):
+                    continue
+                package = ".".join(path.parent.relative_to(root.parent).parts)
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                    if isinstance(node, ast.ImportFrom):
+                        prefix = resolve_name("." * node.level + (node.module or ""), package) + "."
+                    elif isinstance(node, ast.Import):
+                        prefix = ""
+                    else:
+                        continue
+                    for alias in node.names:
+                        name = prefix + alias.name
+                        where = f"{path.relative_to(root)}:{node.lineno} imports {name}"
+                        if layer == "services":
+                            self.assertFalse((name + ".").startswith(
+                                ("cli.commands.", "cli.output.", "cli.__main__.")), where)
+                        elif name.startswith("cli.services."):
+                            self.assertNotIn("._", name, where)
+                        elif name.startswith("cli.commands."):
+                            self.assertEqual(name.split(".")[:3], package.split(".")[:3], where)
 
 
 class OutputContractTest(unittest.TestCase):

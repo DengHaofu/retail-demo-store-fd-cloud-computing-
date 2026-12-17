@@ -1,8 +1,8 @@
 # CLI 前台观测
 
-[CLI 契约](../cli.md) · [采样实现](../../../src/cli/commands/observe/sampler.py)
+[CLI 契约](../cli.md) · [前台命令](../../../src/cli/commands/observe/sampler.py) · [采样服务](../../../src/cli/services/sampling.py)
 
-前台采样与事件归一已实现。`observe` 读取集群状态、基于 Pod UID 关联采样，在调用方指定的目录中追加记录，不改动副本。
+`start_sampling` 在业务和控制命名空间建立事件基线，重试耗尽则报告 `baseline_failed`。每次 `Sampler.sample()` 按 Pod UID 关联计数，返回同一窗口的服务、Pod、预算和事件。`observe` 命令控制时长、间隔与信号，在调用方指定的目录中追加记录，不改动副本。
 
 ## 启动与收尾
 

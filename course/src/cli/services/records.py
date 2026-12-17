@@ -6,12 +6,17 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
 from pathlib import Path
+from typing import TypedDict
 
 from lib.storage import iter_jsonl, write_json_atomic
 
 from .settings import REPO_ROOT
+
+
+class RunSummary(TypedDict):
+    recordsDir: str
+    files: dict[str, dict[str, object]]
 
 
 def evidence_rel(path: Path) -> str:
@@ -22,11 +27,11 @@ def evidence_rel(path: Path) -> str:
         return str(path)
 
 
-def summarize(*, records_dir: Path) -> Mapping[str, object]:
-    """收尾汇总：统计记录目录内容并写 summary.json，返回汇总。"""
+def summarize(*, records_dir: Path) -> RunSummary:
+    """汇总指定目录并原子写入 summary.json。记录缺失按空表处理，损坏或写入失败则报错。"""
     records_dir = Path(records_dir)
-    summary: dict[str, object] = {"recordsDir": str(records_dir), "files": {}}
-    files: dict[str, object] = {}
+    files: dict[str, dict[str, object]] = {}
+    summary: RunSummary = {"recordsDir": str(records_dir), "files": files}
     for name in ("cluster.jsonl", "events.jsonl", "load.jsonl"):
         path = records_dir / name
         rows = list(iter_jsonl(path))  # 缺失文件返回空表
@@ -50,6 +55,5 @@ def summarize(*, records_dir: Path) -> Mapping[str, object]:
                 categories[category] = categories.get(category, 0) + 1
             info["categories"] = categories
         files[name] = info
-    summary["files"] = files
     write_json_atomic(records_dir / "summary.json", summary)
     return summary

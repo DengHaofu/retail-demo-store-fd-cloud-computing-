@@ -3,30 +3,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from lib.config import canonical_json, params_sha256, require_keys, sha256_bytes
 
-from .. import DeployContext, OWNER, require
-from .. import controller_image, images
-from . import assert_only_owner
+from cli.services import OWNER, images, require
+from cli.services.state import controller_snapshot
+from . import Bundle, Control, assert_only_owner
 
 
-@dataclass(frozen=True)
-class Bundle:
-    objects: list[dict]
-    image: dict
-    identity: dict
-
-
-def _config(env: DeployContext) -> Mapping[str, object]:
-    config = env.control_plane.get("controller")
+def _config(control: Control) -> Mapping[str, object]:
+    config = control.control_plane.get("controller")
     require(isinstance(config, Mapping) and config.get("manifest"),
             "B2 dependency unavailable: T03 controller has not been delivered")
     return config
 
 
-def runtime_config(env: DeployContext, params: Mapping) -> str:
+def runtime_config(control: Control, params: Mapping) -> str:
     require_keys(params, ("reservationReplicas", "intervalSeconds", "httpPort", "metricsPort",
                           "requestTimeoutSeconds", "dryRun", "policy"), where="autoscaler")
     require("namespace" not in params and params["dryRun"] is False, "B2 requires derived namespace and live mode")
@@ -40,28 +32,28 @@ def runtime_config(env: DeployContext, params: Mapping) -> str:
     require_keys(policy, ("tolerance", "staleSeconds", "scaleUp", "scaleDown", "services"), where="policy")
     services = policy["services"]
     require(isinstance(services, list) and all(isinstance(row, dict) for row in services)
-            and len(services) == len(env.targets)
-            and {row.get("name") for row in services} == set(env.targets), "B2 targets mismatch or duplicate")
-    bounds = env.params("hpa")
+            and len(services) == len(control.targets)
+            and {row.get("name") for row in services} == set(control.targets), "B2 targets mismatch or duplicate")
+    bounds = control.params("hpa")
     for row in services:
         for key in ("minReplicas", "maxReplicas"):
             require(type(row.get(key)) is int and row[key] == bounds[key], f"B2/HPA {key} mismatch")
-    runtime = dict(params, namespace=env.namespace)
+    runtime = dict(params, namespace=control.namespace)
     runtime.pop("reservationReplicas")
     return canonical_json(runtime)
 
 
-def prepare(env: DeployContext) -> Bundle:
-    config = _config(env)
+def prepare(control: Control, image: dict) -> Bundle:
+    config = _config(control)
     require(config.get("shutdownContract") == "SIGTERM-quiesce-before-exit", "Invalid B2 shutdown contract")
-    params = env.params("autoscaler")
-    text = runtime_config(env, params)
+    params = control.params("autoscaler")
+    text = runtime_config(control, params)
     digest = sha256_bytes(text.encode("utf-8"))
-    objects = env.cluster.render_manifest(env.resolve(config["manifest"]))
+    objects = control.cluster.render_manifest(control.tools.resolve(config["manifest"]))
     require(len(objects) == 1 and objects[0]["kind"] == "Deployment", "Expected one B2 Deployment")
     obj = objects[0]
     obj.pop("status", None)
-    obj["metadata"].update(name=env.controller, namespace=env.control_ns)
+    obj["metadata"].update(name=control.controller, namespace=control.control_ns)
     obj["metadata"].setdefault("labels", {}).update(OWNER)
     spec = obj["spec"]
     template = spec["template"]
@@ -70,7 +62,7 @@ def prepare(env: DeployContext) -> Bundle:
             and len(pod["containers"]) == 1 and not pod.get("initContainers")
             and pod.get("terminationGracePeriodSeconds") == 60 and pod.get("automountServiceAccountToken"),
             "B2 requires a single Recreate process with ServiceAccount and 60s grace")
-    pod["serviceAccountName"] = env.controller
+    pod["serviceAccountName"] = control.controller
     container = pod["containers"][0]
     require(container.get("name") == "autoscaler" and all(
         container.get(probe, {}).get("httpGet", {}).get("path") == path
@@ -82,22 +74,21 @@ def prepare(env: DeployContext) -> Bundle:
             and container["imagePullPolicy"] == "Never"
             and container["volumeMounts"] == [{"name": "config", "mountPath": "/etc/autoscaler", "readOnly": True}],
             "Invalid B2 entrypoint, image policy or config mount")
-    budget = env.control_plane["controlRequests"]
+    budget = control.control_plane["controlRequests"]
     container["resources"] = {"requests": budget, "limits": {"memory": budget["memory"]}}
     container["ports"] = [{"name": "http", "containerPort": params["httpPort"]}]
-    name = env.controller + "-config"
+    name = control.controller + "-config"
     pod["volumes"][0]["configMap"]["name"] = name
     cm = {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": name, "namespace": env.control_ns, "labels": OWNER},
+          "metadata": {"name": name, "namespace": control.control_ns, "labels": OWNER},
           "data": {"config.json": text}}
-    image = controller_image.prepare(env, dict(config))
     container["image"] = image["localRef"]
     # Validate with the actual C parser from the built image, without cluster access.
     validator = ("from pathlib import Path\n"
                  "from autoscaler import main\n"
                  "if not hasattr(main, 'load_config'): raise SystemExit('B2 requires T03 controller sources')\n"
                  "main.load_config(Path('/dev/stdin'))")
-    env.docker_run("run", "--rm", "--network", "none", "-i", image["localRef"], "python", "-B", "-c",
+    control.tools.docker_run("run", "--rm", "--network", "none", "-i", image["localRef"], "python", "-B", "-c",
                    validator, stdin=text)
     template["metadata"].setdefault("annotations", {}).update({
         "course.retail/config-sha256": digest, "course.retail/image-digest": image["configDigest"]})
@@ -106,12 +97,12 @@ def prepare(env: DeployContext) -> Bundle:
                                      "paramsSha256": params_sha256(params)})
 
 
-def check_access(env: DeployContext) -> None:
+def check_access(control: Control) -> None:
     """Inspect effective grants, including other bindings to the controller account."""
-    subject = f"system:serviceaccount:{env.control_ns}:{env.controller}"
+    subject = f"system:serviceaccount:{control.control_ns}:{control.controller}"
     review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
-              "spec": {"namespace": env.namespace}}
-    result = env.cluster.run(["create", "--raw=/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+              "spec": {"namespace": control.namespace}}
+    result = control.cluster.run(["create", "--raw=/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
                               "--as", subject, "-f", "-"], stdin=canonical_json(review))
     status = json.loads(result)["status"]
     require(not status.get("incomplete"), "Incomplete controller permissions")
@@ -126,97 +117,72 @@ def check_access(env: DeployContext) -> None:
         names = set(rule.get("resourceNames") or [])
         require(rule["apiGroups"] == ["apps"] and rule["resources"] == ["deployments/scale"]
                 and set(rule["verbs"]) <= {"get", "patch", "update"}
-                and names and names <= set(env.targets), "Unexpected controller write permission")
+                and names and names <= set(control.targets), "Unexpected controller write permission")
         if "patch" in rule["verbs"]:
             writable.update(names)
-    require(writable == set(env.targets), "Missing target scale permissions")
+    require(writable == set(control.targets), "Missing target scale permissions")
     for resource in ("nodes", "pods", "deployments.apps", "resourcequotas",
                      "pods.metrics.k8s.io", "nodes.metrics.k8s.io"):
-        args = ["auth", "can-i", "list", resource, "--as", subject, "-n", env.namespace]
-        require(env.cluster.run(args).strip() == "yes", f"Missing controller read permission: {resource}")
+        args = ["auth", "can-i", "list", resource, "--as", subject, "-n", control.namespace]
+        require(control.cluster.run(args).strip() == "yes", f"Missing controller read permission: {resource}")
 
 
-def check(env: DeployContext) -> Mapping[str, object]:
-    for obj in env.b2.objects:
-        existing = env.cluster.get_optional(obj["kind"].lower(), obj["metadata"]["name"], env.control_ns)
+def check(control: Control) -> Mapping[str, object]:
+    require(control.b2 is not None, "Missing prepared B2 deployment")
+    for obj in control.b2.objects:
+        existing = control.cluster.get_optional(obj["kind"].lower(), obj["metadata"]["name"], control.control_ns)
         require(not existing or OWNER.items() <= existing["metadata"].get("labels", {}).items(),
                 "Foreign B2 resource")
-    hard = env.cluster.get("resourcequota", env.control_plane["controlQuotaName"], namespace=env.control_ns)["spec"]["hard"]
-    require(hard == {"requests." + k: v for k, v in env.control_plane["controlRequests"].items()},
+    hard = control.cluster.get("resourcequota", control.control_plane["controlQuotaName"], namespace=control.control_ns)["spec"]["hard"]
+    require(hard == {"requests." + k: v for k, v in control.control_plane["controlRequests"].items()},
             "B2 control budget mismatch")
-    check_access(env)
-    env.cluster.apply(env.b2.objects, dry_run=True)
-    return {"passed": True, "mode": "autoscaler", **env.b2.identity}
+    check_access(control)
+    control.cluster.apply(control.b2.objects, dry_run=True)
+    return {"passed": True, "mode": "autoscaler", **control.b2.identity}
 
 
-def start(env: DeployContext) -> Mapping[str, object]:
-    bundle = env.b2
-    env.check_lease()
-    env.cluster.apply(bundle.objects, dry_run=False)
-    env.cluster.wait_workload("deployment", env.controller, namespace=env.control_ns, replicas=1)
-    return verify(env)
+def start(control: Control) -> Mapping[str, object]:
+    bundle = control.b2
+    control.check_lease()
+    control.cluster.apply(bundle.objects, dry_run=False)
+    control.cluster.wait_workload("deployment", control.controller, namespace=control.control_ns, replicas=1)
+    return verify(control)
 
 
-def verify(env: DeployContext) -> dict:
-    owner = assert_only_owner(env, "autoscaler")
-    controller = env.cluster.get("deployment", env.controller, namespace=env.control_ns)
-    pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns)
+def verify(control: Control) -> dict:
+    owner = assert_only_owner(control, "autoscaler")
+    controller = control.cluster.get("deployment", control.controller, namespace=control.control_ns)
+    pods = control.cluster.workload_pods("deployment", control.controller, namespace=control.control_ns)
     require(len(pods) == 1 and not pods[0]["metadata"].get("deletionTimestamp"), "B2 Pod is terminating")
-    config = env.cluster.get("configmap", env.b2.objects[0]["metadata"]["name"], namespace=env.control_ns)
-    require(config["data"] == env.b2.objects[0]["data"], "B2 ConfigMap drift")
-    images.verify_running_images(env, [env.b2.image], [controller], pods)
-    state = snapshot(env, controller, pods)
-    env.save("controller-runtime", state)
+    config = control.cluster.get("configmap", control.b2.objects[0]["metadata"]["name"], namespace=control.control_ns)
+    require(config["data"] == control.b2.objects[0]["data"], "B2 ConfigMap drift")
+    images.verify_running_images(control.tools, [control.b2.image], [controller], pods)
+    state = snapshot(control, controller, pods)
+    control.save("controller-runtime", state)
     require(state["healthy"] and state["ready"] == 1 and state["lastSuccessAt"]
-            and state["configSha256"] == env.b2.identity["controllerConfigSha256"],
+            and state["configSha256"] == control.b2.identity["controllerConfigSha256"],
             "Controller unhealthy or loaded config differs from deployment")
-    return {**owner, **env.b2.identity}
+    return {**owner, **control.b2.identity}
 
 
-def stop(env: DeployContext) -> Mapping[str, object]:
-    env.check_lease()
-    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
+def stop(control: Control) -> Mapping[str, object]:
+    control.check_lease()
+    controller = control.cluster.get_optional("deployment", control.controller, control.control_ns)
     if controller:
         require(OWNER.items() <= controller["metadata"].get("labels", {}).items(), "Foreign B2 Deployment")
-        env.cluster.scale("deployment", env.controller, 0, namespace=env.control_ns)
-        env.cluster.wait_workload("deployment", env.controller, namespace=env.control_ns, replicas=0)
-    require(not env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns),
+        control.check_lease()
+        control.cluster.scale("deployment", control.controller, 0, namespace=control.control_ns)
+        control.cluster.wait_workload("deployment", control.controller, namespace=control.control_ns, replicas=0)
+    require(not control.cluster.workload_pods("deployment", control.controller, namespace=control.control_ns),
             "B2 shutdown not confirmed")
     return {"mode": "fixed", "controllerStopped": bool(controller)}
 
 
-def snapshot(env: DeployContext, controller: dict | None, pods: list) -> dict:
-    spec = controller["spec"] if controller else {}
-    observed = controller.get("status", {}) if controller else {}
-    state = {"desired": spec.get("replicas", 0), "actual": observed.get("replicas", 0),
-             "ready": observed.get("readyReplicas", 0), "pods": [p["metadata"]["uid"] for p in pods],
-             "healthy": None, "configSha256": None, "lastSuccessAt": None, "lastExecution": None}
-    if not pods and not state["desired"]:
-        return state
-    state["healthy"] = False
-    if len(pods) != 1:
-        return {**state, "error": "Expected one controller Pod"}
-    pod = pods[0]
-    try:
-        container = pod["spec"]["containers"][0]
-        state.update(image=container["image"], imageID=pod["status"]["containerStatuses"][0]["imageID"])
-        port = container["ports"][0]["containerPort"]
-        path = f"/api/v1/namespaces/{env.control_ns}/pods/{pod['metadata']['name']}:{port}/proxy/"
-        info = env.cluster.get_raw(path + "status")
-        cycle = info.get("lastCycle") or {}
-        execution = cycle.get("execution") or {}
-        state.update(configSha256=info["configSha256"], lastSuccessAt=info["lastSuccessAt"],
-                     lastCycle=cycle, lastExecution=execution)
-        state["healthy"] = (env.cluster.get_raw(path + "healthz")["ok"]
-                            and env.cluster.get_raw(path + "readyz")["ok"]
-                            and cycle.get("ok") is True
-                            and not any(result.get("status") == "failed" for result in execution.values()))
-    except Exception as error:
-        state["error"] = str(error)
-    return state
+def snapshot(control: Control, controller: dict | None, pods: list) -> dict:
+    return controller_snapshot(control.cluster, control.control_ns, controller, pods)
 
 
-def status(env: DeployContext) -> Mapping[str, object]:
-    controller = env.cluster.get_optional("deployment", env.controller, env.control_ns)
-    pods = env.cluster.workload_pods("deployment", env.controller, namespace=env.control_ns) if controller else []
-    return {"mode": "autoscaler", "controller": snapshot(env, controller, pods)}
+def status(control: Control) -> Mapping[str, object]:
+    controller = control.cluster.get_optional("deployment", control.controller, control.control_ns)
+    pods = control.cluster.workload_pods("deployment", control.controller, namespace=control.control_ns) if controller else []
+    return {"mode": "autoscaler", "controller": snapshot(control, controller, pods)}

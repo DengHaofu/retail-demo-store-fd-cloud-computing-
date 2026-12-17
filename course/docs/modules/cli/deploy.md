@@ -53,36 +53,27 @@ python -B -m cli status --check --checks autoscaler
 | `hpa` | 两个 HPA | HPA | 预留占位保持 |
 | `autoscaler` | 单副本 Deployment + SA/RBAC | autoscaler 进程 | 占满，预留切 0 |
 
-`deploy.py` 在操作锁内校验目标、停止旧控制方、应用固定基线并启动目标模式，最后断言只有一个副本控制方。首次执行安装商城，重复部署同一模式不会重置数据。`scale` 不切换模式或改参数文件。
+`deploy.py` 在操作锁内依次准备镜像、生成清单、制定计划、执行并按需冒烟。`rollout` 在写入前复核现场，切换时先做预检，再确认旧控制方已退出、交接预留、应用固定基线、启动目标模式并核验唯一控制方。启动失败时，只有旧控制方已退出且新控制方清理成功，才尝试恢复 fixed。即使恢复成功，仍返回最初的错误。
 
-- 模式接口由 `modes/__init__.py` 定义，包括 `check / start / stop / status`。扩展时提供 `modes/<name>.py` 和 `course/deploy/control/<mode>/` 参数目录。
+首次部署安装商城。重复部署 fixed 会重新应用固定基线。重复部署 HPA 或 B2 时，身份匹配就保留控制器并复核，身份变化则重建。普通部署拒绝绕过未完成的恢复，`stop` 保留恢复阶段。`scale` 不切换模式或改参数文件。
+
+- 模式接口由 [rollout/modes](../../../src/cli/services/rollout/modes/) 定义，包括 `check / start / stop / status`。扩展时提供 `services/rollout/modes/<name>.py` 和 `course/deploy/control/<mode>/` 参数目录。
 - 模式参数以 `course/deploy/control/<mode>/params.json` 为准，控制器配置经 ConfigMap 挂载，调参无需重建镜像。内部模式映射保留 B0、B1、B2，命令行和状态记录统一使用 `fixed`、`hpa`、`autoscaler`。
 - 部署记录 `mode`、`version`、`digest`、`paramsSha256` 和 `manifestSha256`。清单摘要包含渲染后的商城清单、目标模式对象及探针、preStop 和宽限期等生命周期配置。
-- 切换时先更新完整身份，再写 `mode-after` 快照。`status` 查询集群记录的身份。重复部署 HPA 时，身份相同就保留控制器并核验状态，变化时重新应用。
+- 切换时先更新完整身份，再写 `mode-after` 快照。`status` 查询集群记录的身份。B2 另以 `controllerConfigSha256` 和 `controllerImageDigest` 区分控制器配置和镜像，商城摘要保持独立。
 
 ## 源码与资产
 
-```text
-deploy/
-├─ __init__.py      DeployContext 复用本次命令的 Session，管理证据、锁和状态
-├─ deploy.py        安装或切换模式（deploy fixed/hpa/autoscaler）
-├─ controller_image.py  B2 源码摘要、镜像构建、导入与校验
-├─ manifest.py      清单渲染与对象目录（Kustomize → 派生集合/卷/镜像）
-├─ images.py        镜像准备（deploy 内部步骤）
-├─ stop.py          业务副本缩到 0，保留数据（stop）
-├─ status.py        当前状态与 --check 验收入口（status）
-├─ selfcheck.py     环境检查实现（status --check 调用）
-├─ restore.py       数据与环境恢复（restore）
-├─ scale.py         单服务副本调整（scale，仅 fixed 模式）
-├─ probes.py        真实 Service / 订单 / DynamoDB / 数据计数探针
-├─ selfcheck_load.js HPA 诊断负载（固定 Checkout Pod 内有界 Node 进程）
-├─ guard.py         操作锁与状态记录（deploy/stop/restore/scale 共用）
-└─ modes/           三种部署模式
-   ├─ __init__.py   模式接口与分发
-   ├─ fixed.py      固定副本
-   ├─ hpa.py        CPU HPA
-   └─ autoscaler.py 容量控制器
-```
+[命令组](../../../src/cli/commands/deploy/) 由 `DeployContext` 复用本次 `Session`，管理证据和操作锁生命周期。`operations.py` 将配置、客户端及受限回调交给服务。五条命令分别由同名模块编排，`selfcheck.py` 负责选择验收步骤。
+
+| [服务模块](../../../src/cli/services/) | 责任 |
+| --- | --- |
+| `guard.py` | 校验节点和命名空间归属，获取及续租 Lease，读写操作阶段与已部署身份 |
+| `images.py`、`controller_image.py` | 核验商城、指标与 B2 镜像的来源、传输和节点身份 |
+| `manifests.py` | 从 Catalog 派生资源集合、卷映射、清单和身份 |
+| `rollout/` | 制定计划、准备实验台、交接控制权、部署并核验，模式驱动留在 `modes/` |
+| `state.py`、`workloads.py` | 读取状态与预算，执行手动伸缩、停机和数据恢复 |
+| `probes.py`、`acceptance.py` | 在调用方明确选择时执行购物、数据持久性、后端重启等探针与验收 |
 
 部署资产位于 `course/deploy/`。从 [index.json](../../../deploy/index.json) 读取指针，`local.json` 管理本机证据路径。商城的 namespace、配额、业务与后端集合、PVC、镜像和基础副本由 `retail/overlays/local` 渲染结果派生。`control/targets.json` 仅登记伸缩目标，`lab/` 提供控制命名空间、预算、Lease 与 Metrics Server 参数。文件布局和调参方法沿页首的部署配置总纲查询。
 

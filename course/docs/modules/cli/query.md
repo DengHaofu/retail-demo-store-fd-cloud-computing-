@@ -2,13 +2,13 @@
 
 [CLI 契约](../cli.md) · [源码](../../../src/cli/commands/query/)
 
-服务、Pod 与事件查询均已实现。命令通过 `services.runtime.Session` 组装只读会话，直接查询集群或读取显式指定的记录目录，无需启动后台服务。
+命令将只读会话交给 [views](../../../src/cli/services/views.py) 查询。该服务组合实时集群数据和显式指定的记录，命令负责参数检查与输出。查询无需后台进程。
 
-| 命令 | 返回内容 | 实现 |
+| 命令 | 返回内容 | 服务入口 |
 | --- | --- | --- |
-| `query services [--records-dir <目录>]…` | 模式、期望/实际/就绪副本、endpoint 数和窗口指标 | `services.py` |
-| `query pods --service <名>` | Pod UID、所在节点、状态、就绪情况和逐 Pod 请求计数 | `pods.py` |
-| `events [--since <时段>] [--service <名>] [--records-dir <目录>]…` | 伸缩触发、Pod 生命周期、控制器决策、异常 | `events.py` |
+| `query services [--records-dir <目录>]…` | 模式、期望/实际/就绪副本、endpoint 数和窗口指标 | `query_services` |
+| `query pods --service <名>` | Pod UID、所在节点、状态、就绪情况和逐 Pod 请求计数 | `query_pods` |
+| `events [--since <时段>] [--service <名>] [--records-dir <目录>]…` | 伸缩触发、Pod 生命周期、控制器决策、异常 | `query_events` |
 
 ## 读取示例
 

@@ -10,43 +10,24 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from functools import cached_property
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 
-from lib.config import canonical_json, load, params_sha256, sha256_bytes, sha256_file
-from lib.kubernetes import Cluster, KubernetesError, quantity
+from lib.config import sha256_file
+from lib.kubernetes import Cluster
 from lib.kubernetes.images import require_containerd
-from cli.services import ServiceError
-from cli.services.settings import ProjectSettings, REPO_ROOT, COURSE_ROOT, SRC_ROOT as SRC_ROOT
+from cli.services import ServiceError, guard, require
+from cli.services.settings import (MODES as MODES, ProjectSettings, REPO_ROOT, COURSE_ROOT,
+                                   SRC_ROOT as SRC_ROOT, mode_name)
 from cli.services.runtime import Session
-from cli.services.manifests import manifest_sha256
+from cli.services.manifests import Catalog, render_raw
 from lib.storage import write_json_atomic
 
-OWNER = {"course.retail/managed-by": "environment"}
-MODE_ALIASES = {
-    "fixed": "fixed",
-    "hpa": "hpa",
-    "autoscaler": "autoscaler",
-    "B0": "fixed",
-    "B1": "hpa",
-    "B2": "autoscaler",
-}
-MODES = ("fixed", "hpa", "autoscaler")
-
-
-class DeploymentError(RuntimeError):
-    """平台操作失败；由 CLI 转成结构化错误。"""
+DeploymentError = ServiceError
 
 
 def utc() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def require(condition: object, message: str) -> None:
-    if not condition:
-        raise DeploymentError(message)
 
 
 def command_run(command: str, function):
@@ -84,22 +65,12 @@ def command_run(command: str, function):
         raise
 
 
-def mode_name(value: str) -> str:
-    try:
-        return MODE_ALIASES[value]
-    except KeyError as error:
-        raise DeploymentError(f"Unknown mode: {value}") from error
-
-
 class DeployContext:
     """一次部署相关命令的执行上下文，业务命名空间以渲染后的清单为准。"""
 
     def __init__(self, command: str, config_path: Path | None = None) -> None:
         self.command = command
-        try:
-            self.session = Session(config_path, deployment=True, trace=self._trace)
-        except ServiceError as error:
-            raise DeploymentError(str(error)) from error
+        self.session = Session(config_path, deployment=True, trace=self._trace)
         settings = self.settings
         self.config_path = self.session.config_path
         self.deploy_dir = settings.deploy_dir
@@ -172,17 +143,10 @@ class DeployContext:
         name = mode_name(mode)
         return self.settings.params(name)
 
-    @cached_property
-    def b2(self):
-        """Keep the validated image, config bytes and manifests together for this invocation."""
-        from .modes.autoscaler import prepare
-        return prepare(self)
-
     def catalog(self):
         """渲染后的商城对象目录；缓存一次，供命令派生集合与卷映射。"""
         if self._catalog is None:
-            from . import manifest
-            self._catalog = manifest.Catalog(manifest.render_raw(self))
+            self._catalog = Catalog(render_raw(self.settings, self.cluster))
         return self._catalog
 
     @property
@@ -270,66 +234,12 @@ class DeployContext:
         path.write_text(text, encoding="utf-8")
         return path
 
-    # ------------------------------------------------------------------ 配置、版本与清单
-    def version_info(self, extra_images: Sequence[Mapping[str, object]] = ()) -> Mapping[str, object]:
-        """应用版本与镜像摘要；images.lock.json 缺失时不得伪造。
-
-        摘要只取跨存储驱动稳定的字段：``pullRef`` 是 registry 清单摘要，
-        ``localRef`` 由它派生。``docker image inspect`` 的 ``Id`` 在 overlay2 与
-        containerd 镜像存储下语义不同（config digest vs index digest），因此不能
-        进入部署身份，否则同一套镜像会得到不同的实验身份。
-        """
-        lock = load(self.image_lock_path)
-        images = list(lock["images"])  # type: ignore[arg-type]
-        payload = [[image["name"], image["pullRef"], image["localRef"]] for image in images]
-        payload += [[image.get("name", "controller"), image.get("pullRef", ""), image.get("localRef", "")]
-                    for image in extra_images]
-        return {
-            "version": str(self.upstream["tag"]),
-            "digest": "sha256:" + sha256_bytes(canonical_json(sorted(payload)).encode("utf-8")),
-            "images": images,
-        }
-
-    def manifest_sha256(self, items: Sequence[Mapping]) -> str:
-        return manifest_sha256(items)
-
-    def params_sha256(self, mode: str) -> str:
-        return params_sha256(self.params(mode))
-
     # ------------------------------------------------------------------ 集群校验
     def ensure_namespace(self, name: str) -> None:
-        existing = self.cluster.get_optional("namespace", name)
-        if existing:
-            require(all(existing["metadata"].get("labels", {}).get(k) == v for k, v in OWNER.items()),
-                    f"Namespace ownership mismatch: {name}")
-            return
-        obj = {"apiVersion": "v1", "kind": "Namespace",
-               "metadata": {"name": name, "labels": OWNER}}
-        try:
-            self.cluster.create(obj)
-        except KubernetesError:
-            existing = self.cluster.get_optional("namespace", name)
-            require(existing and all(existing["metadata"].get("labels", {}).get(k) == v for k, v in OWNER.items()),
-                    f"Cannot establish namespace ownership: {name}")
+        guard.ensure_namespace(self.cluster, name, check_write=self.check_lease)
 
     def validate_cluster(self) -> list[dict]:
-        nodes = self.cluster.nodes()
-        require({node["metadata"]["name"] for node in nodes} == {node["name"] for node in self.cluster_config["nodes"]},
-                "Cluster node identity changed")
-        for node in nodes:
-            spec = next(item for item in self.cluster_config["nodes"] if item["name"] == node["metadata"]["name"])
-            budget = self.cluster_config["budget"]
-            expected_cpu = Decimal(str(spec["cpus"])) - quantity(budget["systemReserved"]["cpu"]) - quantity(budget["kubeReserved"]["cpu"])
-            expected_memory = (spec["memoryMiB"] * 1024**2
-                               - quantity(budget["systemReserved"]["memory"])
-                               - quantity(budget["kubeReserved"]["memory"])
-                               - quantity(budget["evictionHard"]["memory.available"]))
-            allocatable = node["status"]["allocatable"]
-            require(quantity(allocatable["cpu"]) == expected_cpu and quantity(allocatable["memory"]) == expected_memory,
-                    "Allocatable correction lost")
-            require(any(condition["type"] == "Ready" and condition["status"] == "True"
-                        for condition in node["status"]["conditions"]), "Node not Ready")
-        return nodes
+        return guard.validate_cluster(self.cluster, self.cluster_config)
 
     # ------------------------------------------------------------------ 端口转发与 Kind
     @contextmanager
@@ -371,10 +281,15 @@ class DeployContext:
         workers = list(nodes or [node["name"] for node in self.cluster_config["nodes"] if node["role"] == "worker"])
         self.log(f"Importing {len(images)} images into {','.join(workers)}")
         from lib.kubernetes.images import load_archive
+
+        def run_kind(*args, **kwargs):
+            self.check_lease()
+            return self.run_logged([str(self.kind_binary), *args], **kwargs)
+
         try:
             return load_archive(
                 self.docker_run,
-                lambda *args, **kw: self.run_logged([str(self.kind_binary), *args], **kw),
+                run_kind,
                 list(images), str(self.cluster_config["cluster"]["name"]), workers,
                 timeout=float(self.cluster_config["timeouts"].get("imageLoadSeconds", 180)),
                 record=lambda facts: self.save("image-transport", facts),
@@ -382,16 +297,14 @@ class DeployContext:
         except RuntimeError as error:
             raise DeploymentError(str(error)) from error
 
-
     # ------------------------------------------------------------------ 操作锁与状态
     @contextmanager
     def mutation(self) -> Iterator[None]:
-        from .guard import OperationLock
         if self._lease is not None:
             self.check_lease()
             yield
             return
-        lock = OperationLock(self)
+        lock = guard.OperationLock(self.cluster, self.settings, self.namespace, log=self.log)
         lock.acquire()
         self._lease = lock
         try:
@@ -402,11 +315,10 @@ class DeployContext:
             lock.release()
 
     def check_lease(self) -> None:
-        if self._lease is not None:
-            self._lease.check()
+        require(self._lease is not None, "Cluster Lease is not held")
+        self._lease.check()
 
     def state(self, phase: str | None = None, **details: object) -> dict:
-        from .guard import read_state, write_state
         if phase is None:
-            return read_state(self)
-        return write_state(self, phase, **details)
+            return guard.read_state(self.cluster, self.settings)
+        return guard.write_state(self.cluster, self.settings, self.check_lease, phase, **details)
