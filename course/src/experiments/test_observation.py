@@ -58,8 +58,10 @@ class ObservationTest(unittest.TestCase):
                 continue
             if self.mode == "partial-baseline" and name != "catalog":
                 continue
-            valid = not first and not (self.mode == "invalid" and name == "carts")
+            valid = not first and not (self.mode in ("invalid", "partial") and name == "carts")
             row = {"record": "cluster", "window": window(start, end, valid)}
+            if self.mode == "partial" and name == "carts" and not first:
+                row["window"]["partial"] = True
             if name == "budget":
                 row["kind"] = "budget"
             else:
@@ -211,6 +213,9 @@ class ObservationTest(unittest.TestCase):
 
     def test_invalid_target_cannot_cover_load(self):
         self.failure("invalid", "capture_incomplete")
+
+    def test_formal_run_rejects_partial_target_even_with_pod_uid(self):
+        self.failure("partial", "capture_incomplete")
 
     def test_samples_before_load_only(self):
         self.failure("stale", "capture_incomplete")

@@ -75,6 +75,14 @@ class CaptureCheckTest(unittest.TestCase):
     def test_missing_summary_fails(self):
         self.assertIsNotNone(batch._check_capture({}))
 
+    def test_counts_and_verification_must_be_explicit(self):
+        for changes in ({"windowsWritten": True, "windowsPlanned": 1},
+                        {"windowsWritten": 0, "windowsPlanned": 0},
+                        {"verification": {"validWindows": 8}},
+                        {"verification": {"consistent": True, "validWindows": 7}}):
+            with self.subTest(changes=changes):
+                self.assertIsNotNone(batch._check_capture(self._summary(**changes)))
+
 
 class RetryIsolationTest(unittest.TestCase):
     """P1-4：每次尝试用独立目录，重试不追加上一次的窗口。"""

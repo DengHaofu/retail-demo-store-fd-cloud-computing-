@@ -24,7 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -248,13 +249,15 @@ def _run_once(
     deployed = dict(deploy.get("stdout") or {})
 
     # 3. 启动和回收观测，保留部署身份与各步骤的诊断信息。
-    outcome = _capture(str(run["plan"]), records_dir, steps, cwd=cwd, timeout=timeout,
-                       stop_event=stop_event)
+    outcome = capture(str(run["plan"]), records_dir, steps, cwd=cwd, timeout=timeout,
+                      stop_event=stop_event)
     return {"steps": steps, "recordsDir": str(records_dir), "deployed": deployed, **outcome}
 
 
-def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | None,
-             timeout: float, stop_event: Event) -> dict[str, object]:
+def capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | None,
+            timeout: float, stop_event: Event, warmup: float | None = None,
+            during_load: Callable[[Future], None] | None = None,
+            transition_service: str | None = None) -> dict[str, object]:
     """在同一个 try/finally 中管理基线、压测和尾窗，任何阶段退出都回收观测。"""
     result: dict[str, object] = {}
     records_dir.mkdir(parents=True, exist_ok=True)
@@ -269,13 +272,34 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
                                                      "message": str(error)}}
         try:
             steps.append({"step": "observe", "argv": command[4:], "started": True})
-            targets = _wait_baseline(records_dir, observer, stop_event)
-            load = invoke_cli(("load", "run", "--plan", plan, "--records-dir", str(records_dir)),
-                              timeout=timeout, cwd=cwd, stop_event=stop_event, observer=observer)
+            targets = _wait_baseline(records_dir, observer, stop_event, warmup)
+            if transition_service is not None and transition_service not in targets:
+                raise ObservationError("observe_baseline_failed",
+                                       f"{transition_service} is not an observed target")
+
+            def run_load() -> Mapping[str, object]:
+                return invoke_cli(("load", "run", "--plan", plan, "--records-dir", str(records_dir)),
+                                  timeout=timeout, cwd=cwd, stop_event=stop_event, observer=observer)
+
+            if during_load is None:
+                load = run_load()
+            else:
+                # 主线程按时触发，工作线程持续监视 load 和 observe。异常先取消再等回收。
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(run_load)
+                    try:
+                        during_load(pending)
+                        load = pending.result()
+                    except BaseException:
+                        stop_event.set()
+                        raise
             steps.append({"step": "load", **load})
             if not load.get("ok"):
                 return {**result, "ok": False, "error": _with_step(load.get("error"), "load")}
             summary = (load.get("stdout") or {}).get("summary") or {}
+            if (not isinstance(summary, Mapping)
+                    or not isinstance(summary.get("verification"), Mapping)):
+                raise ObservationError("capture_incomplete", "missing load summary or verification")
             result["capture"] = _capture_facts(summary)
             problem = _check_capture(summary)
             if problem:
@@ -300,7 +324,14 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
         return {**result, "ok": False, "error": {"code": "observe_failed",
                                                  "message": stopped["message"]}}
     try:
-        problem = observation.check_coverage(observation.samples(records_dir), targets, windows)
+        ticks = observation.samples(records_dir)
+        problem = observation.check_coverage(ticks, targets, windows)
+        if during_load is not None:
+            result.update(targets=sorted(targets), load=summary, coverage=problem,
+                          observe={"ok": stopped["ok"], "exitCode": stopped["exitCode"]})
+            if problem and transition_service:
+                problem = observation.check_coverage(ticks, targets, windows,
+                                                     partial_service=transition_service)
     except (OSError, ValueError) as error:
         problem = str(error)
     if problem:
@@ -308,8 +339,9 @@ def _capture(plan: str, records_dir: Path, steps: list[dict], *, cwd: Path | Non
     return {**result, "ok": True, "plan": plan}
 
 
-def _wait_baseline(records: Path, process: subprocess.Popen, stop: Event) -> set[str]:
-    deadline = time.monotonic() + OBSERVE_WARMUP_SECONDS
+def _wait_baseline(records: Path, process: subprocess.Popen, stop: Event,
+                   warmup: float | None) -> set[str]:
+    deadline = time.monotonic() + (OBSERVE_WARMUP_SECONDS if warmup is None else warmup)
     while time.monotonic() < deadline:
         _check_observer(process, stop)
         try:
@@ -384,19 +416,24 @@ def _check_capture(summary: Mapping[str, object]) -> str | None:
     if not summary:
         return "load returned no summary"
     verification = summary.get("verification") or {}
-    if summary.get("stoppedEarly"):
+    if summary.get("stoppedEarly") is True:
         return "load stopped early"
+    if summary.get("stoppedEarly") is not False:
+        return "load summary lacks a valid stoppedEarly flag"
     planned = summary.get("windowsPlanned")
     written = summary.get("windowsWritten")
-    if planned is None or written is None:
-        return "load summary lacks window counts"
+    if any(type(count) is not int or count <= 0 for count in (planned, written)):
+        return "load summary lacks positive window counts"
     if written != planned:
         return f"windows written {written} != planned {planned}"
-    if verification.get("consistent") is False:
-        problems = verification.get("problems") or []
+    if verification.get("consistent") is not True:
+        problems = verification.get("problems")
+        if not isinstance(problems, list) or not problems:
+            return "load verification inconsistent or incomplete"
         return "load verification inconsistent: " + "; ".join(map(str, problems[:3]))
-    if not verification.get("validWindows"):
-        return "no valid load window captured"
+    valid = verification.get("validWindows")
+    if type(valid) is not int or valid != written:
+        return f"valid load windows {valid} != written {written}"
     return None
 
 

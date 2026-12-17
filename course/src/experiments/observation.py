@@ -18,6 +18,7 @@ class Sample:
     end: datetime
     services: set[str] = field(default_factory=set)
     valid_services: set[str] = field(default_factory=set)
+    partial_services: set[str] = field(default_factory=set)
     budget: bool = False
     valid_budget: bool = False
 
@@ -34,6 +35,8 @@ class Sample:
                 self.services.add(name)
                 if valid:
                     self.valid_services.add(name)
+                elif row["window"].get("partial") is True:
+                    self.partial_services.add(name)
 
 
 def interval(row: dict) -> tuple[datetime, datetime]:
@@ -80,11 +83,19 @@ def load_windows(records: Path, written: int) -> list[tuple[datetime, datetime]]
 
 
 def check_coverage(ticks: list[Sample], targets: set[str],
-                   windows: list[tuple[datetime, datetime]]) -> str | None:
+                   windows: list[tuple[datetime, datetime]], *,
+                   partial_service: str | None = None) -> str | None:
     """每个负载窗口应与至少一轮有效采样有正交集，不要求边界对齐或发生伸缩。"""
     for index, (start, end) in enumerate(windows):
         overlapping = [tick for tick in ticks if tick.start < end and start < tick.end]
         if any(tick.valid_budget and targets <= tick.valid_services for tick in overlapping):
+            continue
+        # 仅供独立伸缩场景复核。允许指定服务有 Pod UID 但部分指标缺失，
+        # 不改变原始有效性，预算、另一服务与压测期间的完整采样仍须有效。
+        if partial_service and any(
+            tick.valid_budget and partial_service in tick.partial_services
+            and targets - {partial_service} <= tick.valid_services for tick in overlapping
+        ):
             continue
         missing = []
         if not any(tick.valid_budget for tick in overlapping):

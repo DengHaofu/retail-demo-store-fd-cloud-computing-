@@ -33,6 +33,22 @@ class ContinuityError(RuntimeError):
     """模式不符、控制器在跑或 CLI 调用失败。"""
 
 
+def fixed_snapshot(*, cwd: Path | None, timeout: float, stop_event: Event) -> Mapping[str, object]:
+    """独立场景起步和每次触发前都重新核对控制权。"""
+    status = batch.invoke_cli(("status",), timeout=timeout, cwd=cwd, stop_event=stop_event)
+    if not status.get("ok"):
+        raise ContinuityError(f"status failed: {status.get('error')}")
+    snapshot = status.get("stdout") or {}
+    mode = snapshot.get("mode")
+    if mode != REQUIRED_MODE or snapshot.get("hpas"):
+        raise ContinuityError(
+            f"scale requires {REQUIRED_MODE} mode without HPA; current mode is {mode!r}")
+    controller = snapshot.get("controller") or {}
+    if controller.get("actual") or controller.get("pods"):
+        raise ContinuityError("autoscaler is running; scale is not allowed")
+    return snapshot
+
+
 def run_isolated(
     *,
     experiment_id: str,
@@ -52,17 +68,7 @@ def run_isolated(
     records_dir = Path(output_dir)
     records_dir.mkdir(parents=True, exist_ok=True)
 
-    status = batch.invoke_cli(("status",), timeout=timeout, cwd=cwd, stop_event=stop_event)
-    if not status.get("ok"):
-        raise ContinuityError(f"status failed: {status.get('error')}")
-    snapshot = status.get("stdout") or {}
-    mode = snapshot.get("mode")
-    if mode != REQUIRED_MODE:
-        raise ContinuityError(
-            f"scale requires {REQUIRED_MODE} mode; current mode is {mode!r}")
-    controller = snapshot.get("controller") or {}
-    if int(controller.get("actual") or 0) > 0:
-        raise ContinuityError("autoscaler is running; scale is not allowed")
+    fixed_snapshot(cwd=cwd, timeout=timeout, stop_event=stop_event)
 
     scaled = batch.invoke_cli(
         ("scale", "--service", service, "--replicas", str(target_replicas)),

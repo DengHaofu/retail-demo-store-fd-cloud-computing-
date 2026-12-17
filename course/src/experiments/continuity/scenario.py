@@ -15,19 +15,16 @@
 """
 from __future__ import annotations
 
-import subprocess
-import sys
-import tempfile
-import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
-from experiments import batch, observation
+from experiments import batch
 
-from . import ContinuityError, REQUIRED_MODE, run_isolated
+from . import ContinuityError, fixed_snapshot, run_isolated
 
 #: 等第一轮基线采样的上限（秒）：采样分辨率 15s + 余量。
 BASELINE_TIMEOUT_SECONDS = 30.0
@@ -57,70 +54,34 @@ def run_scenario(
     if not 0 < up_at < down_at:
         raise ContinuityError("require 0 < up_at < down_at")
     stop = stop_event or Event()
-    records = Path(records_dir)
-    if records.exists() and any(records.iterdir()):
+    records = Path(records_dir).resolve()
+    if records.exists() and (not records.is_dir() or any(records.iterdir())):
         raise ContinuityError(f"refusing to reuse non-empty records dir: {records}")
     records.mkdir(parents=True, exist_ok=True)
 
     _check_start_state(service=service, base_replicas=base_replicas,
                        cwd=cwd, timeout=timeout, stop=stop)
 
-    diagnostics = tempfile.TemporaryFile()
-    observer = subprocess.Popen(
-        [sys.executable, "-B", "-m", "cli", "observe", "--records-dir", str(records)],
-        cwd=str(cwd) if cwd else None,
-        stdout=subprocess.DEVNULL,
-        stderr=diagnostics,
-    )
-    steps: list[dict[str, object]] = []
-    targets: set[str] = set()
-    load_result: dict[str, object] = {}
-    worker: threading.Thread | None = None
-    c1: Mapping[str, object] = {}
-    c2: Mapping[str, object] = {}
-    load_started_at = ""
-    try:
-        targets = _wait_for_baseline(records, observer, stop)
-        steps.append({"step": "baseline", "targets": sorted(targets)})
+    triggers = {}
+    timing = {"upAtSeconds": up_at, "downAtSeconds": down_at}
 
-        t0 = time.monotonic()
-        load_started_at = _utc_now()
+    def trigger_pair(pending: Future) -> None:
+        started = time.monotonic()
+        timing["loadStartedAt"] = _utc_now()
+        for name, offset, replicas in (("c1", up_at, up_replicas), ("c2", down_at, base_replicas)):
+            _wait_until(started + offset, pending, stop, name)
+            scaled = run_isolated(experiment_id=experiment_id, service=service,
+                                  target_replicas=replicas, output_dir=records,
+                                  stop_event=stop, cwd=cwd, timeout=timeout)
+            triggers[name] = _trigger_summary(scaled)
 
-        def run_load() -> None:
-            load_result["value"] = batch.invoke_cli(
-                ("load", "run", "--plan", plan, "--records-dir", str(records)),
-                timeout=timeout, cwd=cwd, stop_event=stop, observer=observer)
-
-        worker = threading.Thread(target=run_load, name="continuity-load", daemon=True)
-        worker.start()
-
-        _wait_until(t0 + up_at, worker, observer, stop, "C1")
-        c1 = run_isolated(experiment_id=experiment_id, service=service,
-                          target_replicas=up_replicas, output_dir=records,
-                          stop_event=stop, cwd=cwd, timeout=timeout)
-        steps.append(_trigger_step("c1", c1))
-
-        _wait_until(t0 + down_at, worker, observer, stop, "C2")
-        c2 = run_isolated(experiment_id=experiment_id, service=service,
-                          target_replicas=base_replicas, output_dir=records,
-                          stop_event=stop, cwd=cwd, timeout=timeout)
-        steps.append(_trigger_step("c2", c2))
-
-        worker.join()
-    except BaseException:
-        stop.set()
-        if worker is not None:
-            worker.join(timeout=30)
-        raise
-    finally:
-        stopped = batch.stop_observe(observer)
-        diagnostics.close()
-
-    load = load_result.get("value") or {}
-    if not load.get("ok"):
-        raise ContinuityError(f"load failed: {load.get('error')}")
-    summary = (load.get("stdout") or {}).get("summary") or {}
-    coverage = _coverage(records, targets, summary)
+    outcome = batch.capture(plan, records, [], cwd=cwd, timeout=timeout, stop_event=stop,
+                            warmup=BASELINE_TIMEOUT_SECONDS, during_load=trigger_pair,
+                            transition_service=service)
+    if not outcome["ok"]:
+        error = outcome["error"]
+        raise ContinuityError(f"{error.get('code', 'capture_failed')}: {error.get('message', error)}")
+    summary = outcome["load"]
     return {
         "experimentId": experiment_id,
         "service": service,
@@ -128,19 +89,18 @@ def run_scenario(
         "recordsDir": str(records),
         "baseReplicas": base_replicas,
         "upReplicas": up_replicas,
-        "timing": {"loadStartedAt": load_started_at, "upAtSeconds": up_at,
-                   "downAtSeconds": down_at},
-        "c1": _trigger_summary(c1),
-        "c2": _trigger_summary(c2),
+        "timing": timing,
+        **triggers,
         "load": {
             "windowsPlanned": summary.get("windowsPlanned"),
             "windowsWritten": summary.get("windowsWritten"),
             "stoppedEarly": summary.get("stoppedEarly"),
             "verification": summary.get("verification"),
         },
-        "observe": stopped,
-        "coverage": coverage,
-        "steps": steps,
+        "observe": outcome["observe"],
+        "coverage": outcome["coverage"],
+        "steps": [{"step": "baseline", "targets": outcome["targets"]},
+                  *({"step": name, **step} for name, step in triggers.items())],
     }
 
 
@@ -149,74 +109,27 @@ def _check_start_state(
     cwd: Path | None, timeout: float, stop: Event,
 ) -> None:
     """核对 fixed 模式、无控制器在跑、目标服务起始副本为固定值。"""
-    status = batch.invoke_cli(("status",), timeout=timeout, cwd=cwd, stop_event=stop)
-    if not status.get("ok"):
-        raise ContinuityError(f"status failed: {status.get('error')}")
-    snapshot = status.get("stdout") or {}
-    mode = snapshot.get("mode")
-    if mode != REQUIRED_MODE:
-        raise ContinuityError(
-            f"scale requires {REQUIRED_MODE} mode; current mode is {mode!r}")
-    controller = snapshot.get("controller") or {}
-    if int(controller.get("actual") or 0) > 0:
-        raise ContinuityError("autoscaler is running; scale is not allowed")
+    snapshot = fixed_snapshot(cwd=cwd, timeout=timeout, stop_event=stop)
     entry = (snapshot.get("replicas") or {}).get(service) or {}
-    current = entry.get("desired")
-    if current != base_replicas:
+    if any(entry.get(key) != base_replicas for key in ("desired", "actual", "ready")):
         raise ContinuityError(
-            f"starting replicas for {service} must be {base_replicas}, got {current}")
+            f"starting replicas for {service} must be {base_replicas}, got {entry}")
 
 
-def _wait_for_baseline(records: Path, observer: subprocess.Popen, stop: Event) -> set[str]:
-    """等第一轮包含两个目标服务、Pod UID 与预算的采样；期间观测退出即失败。"""
-    deadline = time.monotonic() + BASELINE_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if stop.is_set():
-            raise ContinuityError("cancelled before baseline")
-        code = observer.poll()
-        if code is not None:
-            raise ContinuityError(f"observe exited before baseline (exit {code})")
-        try:
-            targets = observation.baseline(observation.samples(records))
-        except ValueError:
-            targets = set()
-        if targets:
-            return targets
-        stop.wait(0.2)
-    raise ContinuityError("observe baseline not ready in time")
-
-
-def _wait_until(
-    target: float,
-    worker: threading.Thread,
-    observer: subprocess.Popen,
-    stop: Event,
-    label: str,
-) -> None:
-    """等到发压后的目标时刻；期间观测或负载提前退出都算失败。"""
+def _wait_until(target: float, pending: Future, stop: Event, label: str) -> None:
+    """负载线程同步监视 observe。若提前结束，保留实际失败原因并停止触发。"""
     while True:
         if stop.is_set():
             raise ContinuityError(f"cancelled before {label}")
-        if observer.poll() is not None:
-            raise ContinuityError(f"observe exited before {label} (exit {observer.returncode})")
-        if not worker.is_alive():
+        if pending.done():
+            load = pending.result()
+            if not load.get("ok"):
+                raise ContinuityError(f"load failed: {load.get('error')}")
             raise ContinuityError(f"load finished before {label}")
         remaining = target - time.monotonic()
         if remaining <= 0:
             return
         stop.wait(min(0.25, remaining))
-
-
-def _trigger_step(name: str, result: Mapping[str, object]) -> dict[str, object]:
-    trigger = result.get("trigger") or {}
-    return {
-        "step": name,
-        "triggerAt": trigger.get("at"),
-        "from": result.get("from"),
-        "to": result.get("to"),
-        "ready": result.get("ready"),
-        "pods": result.get("pods"),
-    }
 
 
 def _trigger_summary(result: Mapping[str, object]) -> dict[str, object]:
@@ -228,19 +141,3 @@ def _trigger_summary(result: Mapping[str, object]) -> dict[str, object]:
         "ready": result.get("ready"),
         "pods": result.get("pods"),
     }
-
-
-def _coverage(
-    records: Path,
-    targets: set[str],
-    summary: Mapping[str, object],
-) -> str | None:
-    """采集后核对：负载窗口是否被有效观测覆盖；返回 None 表示通过。"""
-    written = summary.get("windowsWritten")
-    if not isinstance(written, int) or written <= 0:
-        return None
-    try:
-        windows = observation.load_windows(records, written)
-        return observation.check_coverage(observation.samples(records), targets, windows)
-    except (OSError, ValueError) as error:
-        return str(error)
