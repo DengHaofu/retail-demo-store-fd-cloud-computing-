@@ -148,13 +148,28 @@ class ObserveCompatibilityTest(unittest.TestCase):
             from cli.services.events import controller_decisions
         except ImportError:
             self.skipTest("course/src not on PYTHONPATH")
+        class WindowMetrics(FakeMetrics):
+            def read(self, services, *, at):
+                samples = super().read(services, at=at)
+                samples["catalog"]["cpu"]["windowSeconds"] = 12.5
+                samples["carts"]["qps"].update(valid=False, reason="counter reset", windowSeconds=17)
+                del samples["carts"]["cpu"]
+                return samples
+
         stream = io.StringIO()
-        build(recorder=StdoutRecorder(stream)).reconcile(now=NOW)
+        build(metrics=WindowMetrics(), recorder=StdoutRecorder(stream)).reconcile(now=NOW)
         events = controller_decisions(stream.getvalue(), seen=set())
         self.assertEqual([e["service"] for e in events], ["catalog", "carts"])
         self.assertTrue(all(e["category"] == "decision" and e["source"] == "autoscaler" for e in events))
         self.assertEqual(events[0]["decision"]["final"], 3)
-        json.loads(stream.getvalue().splitlines()[0])
+        raw = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([event["decision"] for event in events], raw)
+        catalog, carts = (event["decision"]["signals"] for event in events)
+        self.assertEqual(catalog["qps"]["windowSeconds"], 15)
+        self.assertEqual(catalog["cpu"]["windowSeconds"], 12.5)
+        self.assertFalse(carts["qps"]["valid"])
+        self.assertEqual(carts["qps"]["windowSeconds"], 17)
+        self.assertIsNone(carts["cpu"]["windowSeconds"])
 
 
 # --------------------------------------------------------------------------- P1 regression tests (#11 review)

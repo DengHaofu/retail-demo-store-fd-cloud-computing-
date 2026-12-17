@@ -169,13 +169,15 @@ def _parse_time(value: object) -> datetime | None:
 
 
 def _signal(sample: object, now: datetime, stale_seconds: float) -> dict[str, object]:
-    """把一个原始信号规整为 {value, valid, reason, at, ageSeconds}；缺失绝不当零。"""
+    """校验信号并保留数据时间与实测窗口。缺失时不推算周期或补零。"""
     if not isinstance(sample, Mapping):
-        return {"value": None, "valid": False, "reason": "missing", "at": None, "ageSeconds": None}
+        return {"value": None, "valid": False, "reason": "missing", "at": None,
+                "windowSeconds": None, "ageSeconds": None}
     value = sample.get("value")
     at = _parse_time(sample.get("at"))
     result: dict[str, object] = {"value": value, "valid": False, "reason": sample.get("reason"),
-                                 "at": sample.get("at"), "ageSeconds": None}
+                                 "at": sample.get("at"), "windowSeconds": sample.get("windowSeconds"),
+                                 "ageSeconds": None}
     if not sample.get("valid"):
         result["reason"] = sample.get("reason") or "reported invalid"
         return result
