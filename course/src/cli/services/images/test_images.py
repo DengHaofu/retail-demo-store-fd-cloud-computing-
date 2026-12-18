@@ -20,25 +20,22 @@ class PrepareImageTests(unittest.TestCase):
 
     def test_unknown_mode_or_missing_controller_rejected_before_retail_work(self):
         for mode in ("typo", "autoscaler"):
-            for reuse in (False, True):
-                tools = Mock(control_plane={"controller": None})
-                with (self.subTest(mode=mode, reuse=reuse),
-                      patch("cli.services.images.prepare._prepare_retail") as prepare,
-                      patch("cli.services.images.prepare.locked_images") as read):
-                    with self.assertRaises(DeploymentError):
-                        prepare_images(tools, mode=mode, reuse_retail=reuse)
-                    prepare.assert_not_called()
-                    read.assert_not_called()
-                    self.assertFalse(tools.mock_calls)
+            tools = Mock(control_plane={"controller": None})
+            with (self.subTest(mode=mode),
+                  patch("cli.services.images.prepare._prepare_retail") as prepare):
+                with self.assertRaises(DeploymentError):
+                    prepare_images(tools, mode=mode)
+                prepare.assert_not_called()
+                self.assertFalse(tools.mock_calls)
 
     def test_only_autoscaler_prepares_the_separate_controller_image(self):
         tools = Mock(control_plane={"controller": {"manifest": "controller.yaml"}})
-        with (patch("cli.services.images.prepare.locked_images", side_effect=lambda _: {"images": []}),
+        with (patch("cli.services.images.prepare._prepare_retail", side_effect=lambda _: {"images": []}),
               patch("cli.services.images.controller.prepare", return_value={"localRef": "b2"}) as prepare):
             for mode in ("fixed", "hpa"):
-                self.assertEqual(prepare_images(tools, mode=mode, reuse_retail=True), {"images": []})
+                self.assertEqual(prepare_images(tools, mode=mode), {"images": []})
             prepare.assert_not_called()
-            result = prepare_images(tools, mode="autoscaler", reuse_retail=True)
+            result = prepare_images(tools, mode="autoscaler")
         prepare.assert_called_once_with(tools, tools.control_plane["controller"])
         self.assertEqual(result, {"images": [], "controller": {"localRef": "b2"}})
 

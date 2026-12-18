@@ -55,11 +55,10 @@ class ImageTools:
 def image_tools(settings: ProjectSettings, container_images: Sequence[Mapping], *,
                 docker_run: Callable[..., str], run_logged: Callable[..., str],
                 log: Callable[[str], None], save: Callable[[str, object], object],
-                check_lease: Callable[[], None], controller_available: bool = True) -> ImageTools:
-    """为本次操作准备镜像工具。控制权验收可以模拟缺少控制器配置的情况，原配置保持不变。"""
-    plane = settings.control_plane if controller_available else {**settings.control_plane, "controller": None}
+                check_lease: Callable[[], None]) -> ImageTools:
+    """从当前会话的配置装配镜像工具。"""
     return ImageTools(
-        cluster_config=settings.cluster_config, control_plane=plane,
+        cluster_config=settings.cluster_config, control_plane=settings.control_plane,
         metrics_config=settings.metrics_config, image_lock_path=settings.image_lock_path,
         kind_binary=COURSE_ROOT / str(settings.cluster_config["kind"]["binary"]),
         container_images=container_images, resolve=settings.resolve,

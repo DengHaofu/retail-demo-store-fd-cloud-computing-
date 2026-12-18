@@ -61,7 +61,7 @@ class GuardTests(unittest.TestCase):
             lock.check()
             self.cluster.get_optional.return_value = {"spec": {"holderIdentity": lock.holder}}
             clock.return_value = lock.lease_seconds + 1
-            with self.assertRaisesRegex(ServiceError, "lost"):
+            with self.assertRaisesRegex(guard.LeaseLost, "lost"):
                 lock.check()
             lock.release()
         self.cluster.replace.assert_not_called()

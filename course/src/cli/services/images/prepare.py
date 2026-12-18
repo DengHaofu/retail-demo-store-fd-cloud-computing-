@@ -52,11 +52,10 @@ def source_parts(name: str, source: str, old: dict | None) -> tuple[str, str]:
     return repo, tag
 
 
-def prepare_images(tools: ImageTools, *, mode: str = "fixed", reuse_retail: bool = False) -> PreparedImages:
+def prepare_images(tools: ImageTools, *, mode: str = "fixed") -> PreparedImages:
     """检查部署模式和控制器依赖，再准备该模式所需的镜像。
 
-    普通部署在核对工作节点上的镜像后按需更新商城镜像锁。验收时复用锁文件，
-    跳过商城镜像的拉取和导入。仅 autoscaler 模式需要另行准备控制器镜像。
+    核对工作节点上的镜像后按需更新商城镜像锁。仅 autoscaler 模式需要另行准备控制器镜像。
     """
     target = mode_name(mode)
     config = None
@@ -64,7 +63,7 @@ def prepare_images(tools: ImageTools, *, mode: str = "fixed", reuse_retail: bool
         config = tools.control_plane.get("controller")
         if not isinstance(config, Mapping) or not config.get("manifest"):
             raise ControllerUnavailable("B2 dependency unavailable: T03 controller has not been delivered")
-    prepared = locked_images(tools) if reuse_retail else _prepare_retail(tools)
+    prepared = _prepare_retail(tools)
     if config is not None:
         prepared["controller"] = controller.prepare(tools, dict(config))
     return prepared

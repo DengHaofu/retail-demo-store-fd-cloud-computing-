@@ -1,11 +1,11 @@
-"""通过商城接口和后端存储读写测试数据，供购物流程、共享状态和持久性检查使用。"""
+"""通过商城接口和后端存储完成部署建表、购物冒烟和数据恢复核验。"""
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from html import unescape
@@ -13,9 +13,7 @@ from http.cookiejar import CookieJar
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
-from uuid import uuid4
 
-from lib import metrics
 from lib.kubernetes import Cluster
 
 from . import require
@@ -153,79 +151,6 @@ def data_counts(tools: ProbeTools) -> dict[str, int]:
         body["ExclusiveStartKey"] = result["LastEvaluatedKey"]
     redis = tools.cluster.exec(tools.namespace, "deployment/checkout-redis", ["redis-cli", "DBSIZE"])
     return {"orders": len(order_ids(tools)), "cartItems": count, "checkoutKeys": int(redis.strip())}
-
-
-def seed(tools: ProbeTools) -> dict:
-    """为测试用户写入购物车和结算数据，返回快照供后续核对。"""
-    customer = "t01-" + uuid4().hex
-    product = service_http(tools, "http://catalog/catalog/products")[0]
-    service_http(tools, f"http://carts/carts/{customer}/items", "POST",
-                 {"itemId": product["id"], "quantity": 1, "unitPrice": int(product["price"])})
-    item = {"id": product["id"], "name": product["name"], "quantity": 1, "price": int(product["price"])}
-    address = {"firstName": "Course", "lastName": "Acceptance", "address1": "100 Main Street",
-               "city": "Anytown", "state": "CA", "zip": "11111", "email": "t01@example.com"}
-    checkout = service_http(tools, f"http://checkout/checkout/{customer}/update", "POST",
-                            {"items": [item], "shippingAddress": address})
-    cart = service_http(tools, f"http://carts/carts/{customer}/items")
-    require(cart and cart[0]["itemId"] == product["id"], "Cart seed failed")
-    return {"customer": customer, "cart": cart, "checkout": checkout, "product": product}
-
-
-def assert_seed(tools: ProbeTools, fixture: dict) -> None:
-    customer = fixture["customer"]
-    require(service_http(tools, f"http://carts/carts/{customer}/items") == fixture["cart"],
-            "Shared cart data changed")
-    require(service_http(tools, f"http://checkout/checkout/{customer}") == fixture["checkout"],
-            "Shared checkout data changed")
-
-
-def metrics_count(tools: ProbeTools, pod: dict, service: str) -> tuple[float, str]:
-    """返回单 Pod 上目标业务请求的累计计数与完整指标文本，供验收比较两次采样。"""
-    path = metrics.metrics_path(service)
-    text = service_http(tools, f"http://{pod['status']['podIP']}:8080{path}")
-    counters = metrics.select(metrics.parse_text(text), metrics.request_counter_name(service))
-    if not counters:
-        raise metrics.MetricsError(f"no request counter series for {service}")
-
-    # 新副本在 burst 前可能只有健康检查计数，尚未收到目标路由的请求。
-    target = "/catalog/products" if service == "catalog" else "/carts/{customerId}/items"
-    count = 0.0
-    for sample in counters:
-        if metrics.request_route(sample, service) != target:
-            continue
-        labels = sample["labels"]
-        assert isinstance(labels, Mapping)
-        # 仅兼容只带 path、不带 method 的旧 Catalog 样本。
-        legacy = (service == "catalog" and "path" in labels
-                  and not {"route", "url", "uri", "method"}.intersection(labels))
-        if labels.get("method") == "GET" or legacy:
-            count += float(sample["value"])
-    return count, text
-
-
-def burst(tools: ProbeTools, url: str, count: int = 100) -> dict:
-    require(type(count) is int and count > 0, "burst count must be a positive integer")
-    script = """
-    const http = require('http'), count = Number(process.argv[2]);
-    let issued = 0, ok = 0, errors = 0;
-    function next() {
-      if (issued >= count) return;
-      issued++;
-      function done(success) {
-        if (success) ok++; else errors++;
-        if (ok + errors === count) console.log(JSON.stringify({ok, errors}));
-        else next();
-      }
-      http.get(process.argv[1], {agent:false}, response => {
-        response.resume();
-        response.on('end', () => done(response.statusCode === 200));
-      }).on('error', () => done(false));
-    }
-    for (let i = 0; i < Math.min(8, count); i++) next();
-    """
-    result = json.loads(tools.cluster.exec(tools.namespace, DEFAULT_EXECUTOR, ["node", "-e", script, url, str(count)]))
-    require(result["ok"] == count and result["errors"] == 0, "Service burst had failures")
-    return result
 
 
 def smoke(tools: ProbeTools) -> dict:

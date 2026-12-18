@@ -1,16 +1,15 @@
 """查询集群状态和资源预算，结合操作记录生成诊断信息。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from lib.config import ConfigError
-from lib.kubernetes import Cluster, effective_requests, quantity
+from lib.kubernetes import Cluster, KubernetesError, effective_requests, quantity
 
-from . import require
-from .shared.resources import control_mode_from_resources, read_control_resources, replica_counts
+from .shared.resources import control_mode_from_resources, pod_ready, read_control_resources, replica_counts
 from .shared.settings import ProjectSettings
 
 if TYPE_CHECKING:
@@ -94,6 +93,7 @@ def controller_snapshot(cluster: Cluster, control_ns: str, controller: dict | No
                      lastCycle=cycle, lastExecution=execution)
         state["healthy"] = (cluster.get_raw(path + "healthz")["ok"]
                             and cluster.get_raw(path + "readyz")["ok"]
+                            and pod_ready(pod) and not pod["metadata"].get("deletionTimestamp")
                             and cycle.get("ok") is True
                             and not any(result.get("status") == "failed" for result in execution.values()))
     except Exception as error:
@@ -107,17 +107,23 @@ class PlatformSnapshot(TypedDict):
     controller: dict | None
     replicas: dict[str, dict]
     controlUsage: dict
-    metricsApiInstalled: bool
+    metricsApiInstalled: bool | None
+    metricsApiError: NotRequired[str]
 
 
 def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> PlatformSnapshot:
     """查询集群当前状态，不读取部署记录。资源查询失败时抛出异常，控制组件的指标查询失败时记录原因。"""
     control_ns = settings.control_ns
     usage = control_usage(cluster, control_ns)
-    metrics_api = bool(cluster.apiservice("v1beta1.metrics.k8s.io"))
+    current: PlatformSnapshot = {"mode": "missing", "hpas": [], "controller": None, "replicas": {},
+                                 "controlUsage": usage, "metricsApiInstalled": None}
+    try:
+        current["metricsApiInstalled"] = bool(cluster.apiservice("v1beta1.metrics.k8s.io"))
+    except (KubernetesError, OSError, ValueError) as error:
+        # 读取失败无法证明 API 未安装。保留其余现场，核验时由当前模式决定是否必需。
+        current["metricsApiError"] = str(error) or type(error).__name__
     if not cluster.get_optional("namespace", namespace):
-        return {"mode": "missing", "hpas": [], "controller": None, "replicas": {},
-                "controlUsage": usage, "metricsApiInstalled": metrics_api}
+        return current
     workloads = cluster.get("deployments", namespace=namespace)["items"]
     stateful = cluster.get("statefulsets", namespace=namespace)["items"]
     # 从同一组现场对象同时派生模式与明细，避免再次读取时恰好遇到控制权切换。
@@ -126,20 +132,89 @@ def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> 
     controller["usage"] = [row for row in usage["samples"]
                            if row["namespace"] == control_ns and row["pod"].startswith(settings.controller + "-")]
     replicas = {item["metadata"]["name"]: replica_counts(item) for item in workloads + stateful}
-    return {
-        "mode": control_mode_from_resources(hpas, obj, pods, settings.targets),
-        "hpas": [{
-            "name": item["metadata"]["name"],
-            "target": item["spec"]["scaleTargetRef"]["name"],
-            "desired": item.get("status", {}).get("desiredReplicas"),
-            "current": item.get("status", {}).get("currentReplicas"),
-            "conditions": item.get("status", {}).get("conditions", []),
-        } for item in hpas],
-        "controller": controller,
-        "replicas": replicas,
-        "controlUsage": usage,
-        "metricsApiInstalled": metrics_api,
-    }
+    current["mode"] = control_mode_from_resources(hpas, obj, pods, settings.targets)
+    current["hpas"] = [{
+        "name": item["metadata"]["name"],
+        "target": item["spec"]["scaleTargetRef"]["name"],
+        "desired": item.get("status", {}).get("desiredReplicas"),
+        "current": item.get("status", {}).get("currentReplicas"),
+        "conditions": item.get("status", {}).get("conditions", []),
+    } for item in hpas]
+    current["controller"] = controller
+    current["replicas"] = replicas
+    return current
+
+
+def _controller_problems(snapshot: Mapping) -> list[str]:
+    """只检查控制器当前能否工作。完整配置和镜像校验留给部署流程。"""
+    problems = []
+    if snapshot["mode"] == "hpa":
+        for item in snapshot["hpas"]:
+            conditions = {c["type"]: c["status"] for c in item["conditions"]}
+            if item["desired"] is None or any(conditions.get(k) != "True" for k in ("AbleToScale", "ScalingActive")):
+                problems.append(f"{item['name']} not active")
+    elif snapshot["mode"] == "autoscaler":
+        controller = snapshot["controller"]
+        if not (controller["desired"] == controller["actual"] == controller["ready"] == 1
+                and len(controller["pods"]) == 1 and controller["healthy"] and controller["lastSuccessAt"]):
+            problems.append(controller.get("error", "Expected a single healthy controller"))
+        expected = snapshot["recordedState"].get("controllerConfigSha256")
+        if not expected or controller["configSha256"] != expected:
+            problems.append("Controller configuration differs from deployment record")
+    return problems
+
+
+def check_status(snapshot: Mapping, catalog: Catalog, *, budget: Mapping | None, targets: Sequence[str],
+                 nodes_ready: bool, claims: Mapping[str, str], endpoints: Mapping[str, int | None],
+                 metrics_available: bool, errors: Mapping[str, str]) -> dict[str, dict]:
+    """只判断这一轮读取的事实。手动伸缩后按当前期望副本核验，不要求复原部署基线。"""
+    mode = snapshot["mode"]
+    checks: dict[str, dict] = {}
+
+    def check(key: str, problems: list[str]) -> None:
+        reason = errors.get(key) or ", ".join(problems)
+        if key == "metrics" and mode == "fixed" and reason:
+            checks[key] = {"passed": True, "warning": reason}
+        else:
+            checks[key] = {"passed": False, "reason": reason} if reason else {"passed": True}
+
+    recorded = snapshot["recordedState"]
+    check("cluster", [] if nodes_ready else ["Cluster nodes unavailable"])
+    ownership = []
+    if mode not in ("fixed", "hpa", "autoscaler"):
+        ownership.append(f"Unavailable control mode: {mode}")
+    if recorded.get("phase") != "ready" or recorded.get("mode") != mode:
+        ownership.append(f"Recorded mode={recorded.get('mode')} phase={recorded.get('phase')}")
+    check("ownership", ownership)
+    if mode == "missing":
+        return checks
+
+    replicas = snapshot["replicas"]
+    workloads = []
+    for name in sorted(catalog.workload_names):
+        counts = replicas.get(name)
+        if counts is None:
+            workloads.append(f"{name} missing")
+        elif not (counts["desired"] > 0 and counts["desired"] == counts["actual"] == counts["ready"]):
+            workloads.append(f"{name} desired={counts['desired']} actual={counts['actual']} ready={counts['ready']}")
+    check("workloads", workloads)
+    expected_claims = [volume["claim"] for volume in catalog.restore_volumes]
+    check("storage", [f"{claim} {claims.get(claim, 'missing')}"
+                      for claim in expected_claims if claims.get(claim) != "Bound"])
+    endpoint_problems = []
+    for name in catalog.business_services:
+        count = endpoints.get(name)
+        if not count:
+            detail = errors.get(f"endpoints/{name}") or ("missing" if count is None else "no ready addresses")
+            endpoint_problems.append(f"{name} {detail}")
+    check("endpoints", endpoint_problems)
+    check("budget", [] if budget and budget["passed"] else [(budget or {}).get("reason", "Budget unavailable")])
+    # metrics_available 仅遍历已存在的非终止 Pod。没有实例时也不能声称目标指标可用。
+    missing = [f"{name} has no ready Pod" for name in targets if not replicas.get(name, {}).get("ready")]
+    check("metrics", missing if metrics_available else ["Metrics API or target Pod metrics unavailable"])
+    if mode in ("autoscaler", "hpa"):
+        check("controller", _controller_problems(snapshot))
+    return checks
 
 
 def reported_parameters(read_params: Callable[[str], Mapping]) -> dict:
@@ -154,6 +229,7 @@ def reported_parameters(read_params: Callable[[str], Mapping]) -> dict:
 
 class BudgetSnapshot(TypedDict):
     passed: bool
+    reason: NotRequired[str]
     observedAt: str
     businessQuota: dict
     controlReserved: dict
@@ -164,11 +240,11 @@ class BudgetSnapshot(TypedDict):
     note: str
 
 
-def read_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *,
+def read_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *, usage: dict | None = None,
                 on_resources: Callable[[Mapping], object] | None = None) -> BudgetSnapshot:
     """核对工作节点的资源预算，并单独报告控制组件的实际用量。
 
-    可通过回调保存校验前的原始资源快照。预算不足时抛出 ServiceError。
+    可通过回调保存校验前的原始资源快照。超预算时保留明细，由调用方决定是否中止。
     """
     namespace, control_ns = catalog.namespace, settings.control_ns
     data = cluster.read_resources(namespace=namespace, deployments=catalog.business_services)
@@ -208,14 +284,16 @@ def read_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *
             "node": pod["spec"].get("nodeName"),
             "cpuMilli": str(request["cpu"] * 1000), "memoryMi": str(request["memory"] / 1024**2),
         })
-    for key in available:
-        require(quantity(quota["requests." + key]) + quantity(reserved[key]) + other[key] <= available[key],
-                f"Shared {key} budget cannot fit")
-    return {
-        "passed": True, "observedAt": datetime.now(timezone.utc).isoformat(),
+    failures = [f"Shared {key} budget cannot fit" for key in available
+                if quantity(quota["requests." + key]) + quantity(reserved[key]) + other[key] > available[key]]
+    report: BudgetSnapshot = {
+        "passed": not failures, "observedAt": datetime.now(timezone.utc).isoformat(),
         "businessQuota": quota, "controlReserved": reserved,
         "nodeResources": data["nodeResources"], "categories": categories,
         "parameters": reported_parameters(settings.params),
-        "controlUsage": control_usage(cluster, control_ns),
+        "controlUsage": control_usage(cluster, control_ns) if usage is None else usage,
         "note": "Control reservation is counted once; requests budget is not actual usage. Formal parameters await S0.",
     }
+    if failures:
+        report["reason"] = ", ".join(failures)
+    return report

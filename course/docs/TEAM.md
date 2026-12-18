@@ -36,7 +36,7 @@ A—D 是分工角色，不代表已指定具体成员。T05 由 D 统一运行�
 
 | 角色 | 主责 | 配套交付 |
 | --- | --- | --- |
-| A | T01 平台与集成；`cli/commands/deploy/`（部署、模式、恢复、自检、`scale`）、`lib/kubernetes/`、`lib/config/`、`course/deploy/` 资产、集群 skill | 搭建本地集群，提供策略切换与环境恢复入口，支持 D 部署和排错 |
+| A | T01 平台与集成；`cli/commands/deploy/`（部署、模式、恢复、只读核验、`scale`）、`course/integration/`、`lib/kubernetes/`、`lib/config/`、`course/deploy/` 资产、集群 skill | 搭建本地集群，提供策略切换与环境恢复入口，支持 D 部署和排错 |
 | B | T02 观测与压测；`cli/commands/query/`、`cli/commands/observe/`、`cli/commands/load/`、`cli/services/{shared/events,records}.py`、`lib/metrics/`、`lib/storage/` | 开发参数化负载与采集/导出工具，交给 D 统一使用；CLI 只处理单次 run（记录目录由调用方指定），控制器决策由 observe 归一呈现为 events 的 decision 记录 |
 | C | T03 容量策略；`autoscaler/`（core / ports / controller / adapters / api） | 制定 S0 标定方法、分析容量结果，交付 B2（`autoscaler`）规则、实现、启停接口和日志 |
 | D | T04 单服务连续性验证、T05 统一采集整理、最终演示；`experiments/`（batch / manifest / continuity / analysis），并统一执行实验 | 在统一集群运行标定与正式实验、采集数据并整理图表，完成连续性分析与最终演示 |
@@ -68,7 +68,7 @@ T06 分工：A 负责平台与部署部分，B 负责观测与压测部分，C �
 
 | 提供方 | 命令面（集成入口） | 使用方与开始条件 |
 | --- | --- | --- |
-| A（T01） | `cli deploy` / `cli status` / `cli scale`：模式切换与恢复、环境自检与状态快照、单个已登记服务的副本调整 | T02 接入负载与观测前先用 `status` 确认环境与副本；T04 的独立连续性验证用 `scale` 触发；不等待平台文档全部完稿 |
+| A（T01） | `cli deploy` / `cli status` / `cli scale`：模式切换与恢复、只读就绪核验与状态快照、单个已登记服务的副本调整 | T02 接入负载与观测前先用 `status` 确认环境与副本；T04 的独立连续性验证用 `scale` 触发；不等待平台文档全部完稿 |
 | B（T02） | `cli query` / `cli events` / `cli observe` / `cli load`：服务级与 Pod 级只读视图、事件流、三类记录、四阶段压测 | T03 用窗口指标与事件校准决策；T04/T05 用 `observe` / `load` 采集；字段字典在正式采集前冻结 |
 | C（T03） | `autoscaler` 控制器经 `cli deploy autoscaler` 安装，决策记录由 `cli events` 呈现 | T04 正式运行只观察控制器触发；T05 关联决策与窗口，不直连控制器、不手工改副本 |
 | D（T05） | S0 第一版容量表、请求组合及测量条件 | T03 接入实测参数；开发样例与正式标定值分开标注，正式运行前冻结 |
@@ -121,7 +121,7 @@ T01 商城集成入口见 [T01 的部署交付说明](tasks/T01_实验平台需�
 
 - 已交付并验证的能力：三节点启动与预算校正、跨节点 DNS/Service 与调度探针；商城 fixed 部署、PVC、真实 UI 购物与 PostgreSQL 订单、Catalog 源码构建与恢复官方镜像；共享状态与多实例接流、CPU HPA 扩容/缩容、后端重启持久性、节点容器重启、幂等数据恢复、Metrics Server，以及 Docker Desktop + WSL 重启恢复。后续部署验收按 A04 执行。
 - 2026-12-14，A 使用 #11 的 `8e18418` 在独立开发命名空间验证了 B2 切换、控制预留、配置更新、决策采集和专项验收。见 [A 的接入记录](log/20261214-A-b2-platform-integration.md)。该结果仅覆盖开发参数与所测版本。
-- 待完成或验证：T03 修正后与 A 合并复验、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。部署回归不替代完整 `status --check`；正式实验前由 D 在统一实验环境确认平台验收结果。
+- 待完成或验证：T03 修正后与 A 合并复验、T05 的 S0 标定与参数冻结、16GB 宿主机复现、Windows 整机重启；T04 生命周期配置修正另记。正式实验前，D 在统一实验环境确认 [T01 平台集成测试](../integration/README.md)的完整报告。日常就绪核验只说明检查时的现场状态。
 - 环境状态与复现：本机集群的启停、数据与镜像存储状态由使用者通过 CLI 核对，不作为团队共享状态登记。部署、恢复及验收入口沿 [T01](tasks/T01_实验平台需求.md) 查询。
 
 本节维护平台状态摘要；集群与商城的详细实测证据分别沿 kind 集群 skill 和 T01 部署入口查询，保存在 `course/.evidence/`，该目录不入库。基线部署与一次验收通过不代表正式对照实验完成。

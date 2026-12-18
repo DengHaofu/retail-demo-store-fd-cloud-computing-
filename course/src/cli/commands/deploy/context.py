@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib.kubernetes import Cluster
-from cli.services import ServiceError, images, require, state
+from cli.services import ControllerUnavailable, ScaleRejected, ServiceError, images, require, state
 from cli.services.shared import guard
 from cli.services.shared.settings import ProjectSettings, REPO_ROOT
 from cli.services.runtime import Session
@@ -32,7 +32,7 @@ def command_run(command: str, function):
     env = DeployContext(command)
     try:
         # 在获取 Lease 前检查镜像存储。即使旧环境未满足镜像要求，也应能查看状态和停机。
-        if command not in ("status", "stop"):
+        if command not in ("status", "status-check", "stop"):
             images.check_image_store(env.docker_run)
         result = function(env)
         if isinstance(result, dict):
@@ -50,8 +50,14 @@ def command_run(command: str, function):
         try:
             error.evidence = env.evidence_rel()  # type: ignore[attr-defined]
             env.save_result({"passed": False, "error": str(error), "evidence": env.evidence_rel()})
-            if isinstance(error, guard.LeaseBusy):
+            if isinstance(error, guard.LeaseLost) or env.lease_lost:
+                env.save("rejection", {"reason": "lease_lost"})
+            elif isinstance(error, guard.LeaseBusy):
                 env.save("lease-busy", {"reason": "lease_busy"})
+            elif isinstance(error, ScaleRejected):
+                env.save("rejection", {"reason": "scale_rejected"})
+            elif isinstance(error, ControllerUnavailable):
+                env.save("rejection", {"reason": "controller_unavailable"})
         except Exception:
             pass
         raise
@@ -73,6 +79,7 @@ class DeployContext:
         self.seq = 0
         self._log_lock = threading.Lock()
         self._lease = None
+        self.lease_lost = False
         self._catalog = None
 
     # ------------------------------------------------------------------ 基本属性
@@ -208,6 +215,15 @@ class DeployContext:
         try:
             yield
             self.check_lease()
+        except Exception as error:
+            # 交接失败的恢复步骤也可能失锁。保留最初的异常，同时阻止调用方继续写。
+            if not isinstance(error, guard.LeaseLost):
+                try:
+                    lock.check()
+                except guard.LeaseLost as lost:
+                    self.lease_lost = True
+                    error.add_note(str(lost))
+            raise
         finally:
             self._lease = None
             lock.release()

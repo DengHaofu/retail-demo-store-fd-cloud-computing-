@@ -5,7 +5,7 @@
 ## 起点与边界
 
 - 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎已启用 containerd 镜像存储、`python -B -m cli status` 能读到已保留的三节点 kind 集群，`kubectl` 与 Kustomize 可用。
-- `deploy`、`status --check`、`scale` 和 `restore` 在获取操作锁前检查宿主镜像存储。检查失败时可用普通 `status` 排查或用 `stop` 停止商城。存储切换注意事项见 [kind-cluster 前置条件](../../skills/kind-cluster/SKILL.md#前置条件)。
+- `deploy`、`scale` 和 `restore` 在获取操作锁前检查宿主镜像存储。检查失败时可用普通 `status` 排查或用 `stop` 停止商城。存储切换注意事项见 [kind-cluster 前置条件](../../skills/kind-cluster/SKILL.md#前置条件)。
 - 集群本身的创建、预算校正与清理不在本目录，沿 [kind-cluster skill](../../skills/kind-cluster/SKILL.md) 执行。
 - **Docker Desktop 重启后先重校预算**：虚拟机 Capacity 可能变化，旧 `systemReserved` 会让 Allocatable 漂移；运行 `kind_cluster.py correct`，不要重建集群，也不要放宽平台校验。
 - 本目录只维护商城对象：官方清单、上游锁、Kustomize 覆盖与镜像锁；部署总入口是 [`../index.json`](../index.json)，分层原则见 [`../README.md`](../README.md)。实验台组件与参数在 [`../lab/`](../lab/README.md)，三种模式的策略在 `../control/`；集群规格与 kind/Kubernetes 版本由 `cluster.json` 唯一登记。
@@ -126,23 +126,9 @@ python -B -m cli restore
 
 ## 平台验收
 
-```powershell
-# 完整平台验收：会切换模式、压两条 HPA 负载、重启节点容器、清空业务数据并回到 fixed
-python -B -m cli status --check
+从 `course/src` 执行 `python -B -m cli status --check` 可只读核对当前环境，具体返回值见[部署命令说明](../../docs/modules/cli/deploy.md#状态与就绪)。
 
-# 排错后仅重跑受影响项，结果同样独立留证
-python -B -m cli status --check --checks shared,persistence
-
-# 显式宿主级检查：Docker Desktop 重启恢复（默认不包含，会中断整台 Docker）
-python -B -m cli status --check --checks restart-desktop
-```
-
-默认检查为 `budget`、`ownership`、`shared`、`persistence`、`hpa-catalog`、`hpa-carts`、`restart`、`restore`。验收从稳定 fixed 且全部工作负载就绪开始；如果商城处于 `stop` 后的 0 副本状态，先执行 `python -B -m cli deploy fixed` 恢复。验收在空闲集群执行，不与正式实验并行；请求发生器是固定 Checkout Pod 中的有界 Node 进程，针对真实 Service 发送业务请求，该位置和开销写入记录，不作为正式压测工具。
-
-- 预算检查分别记录配额创建拒绝与节点不足 Pending；共享状态检查用定向 Pod 读取，多实例接流用 Service 请求与逐 Pod 计数证明。
-- HPA 必须实际扩容并在撤载后缩容，不能用手工改副本或降低阈值替代。
-- 节点恢复仅 stop/start 现有容器，不重建集群；`restart-desktop` 才验证 Docker Desktop + WSL 重启，Windows 整机重启未验证。该检查在引擎与节点恢复后自动调用 kind skill 的 `correct`，再核对 Allocatable、PVC UID、商品指纹、业务数据与 Metrics API。
-- 验收证据写入当次 `status-check` 目录（`check-*.json`、`result.json`、`timeline` 等），平台状态摘要同步到 TEAM.md。
+真实验收使用[独立集成测试](../../integration/README.md)。切换旧脚本时请核对报告覆盖的场景。节点重启会影响整个集群，恢复场景会清空测试数据，必须按排期在独立开发环境中执行。
 
 Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 kind 节点容器为 Exited 则 `docker start` 三节点 → 用 kind skill 的 `correct` 重校 Allocatable → `python -B -m cli status` → `python -B -m cli deploy fixed`。不重建集群，避免丢失节点内 PVC 数据。
 
@@ -162,13 +148,13 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 相同身份重复部署保留 Pod。自动控制方可能在首轮直接扩容。CLI 在 `cluster.json` 的 `timeouts.readySeconds` 内重新核对实际与就绪副本，等待扩缩容完成。镜像、控制权或副本边界异常会直接报错。更新时持有 Lease，停止旧控制方，等待 Pod 退出、预留副本和配额实际收敛，再启动新控制方。启动失败后仅在确认新控制方已退出时恢复 fixed，并保留失败记录。无法确认退出时检查 `switch-failure.json` 和 `cli status`，排障后重试部署。
 
-从就绪的 fixed 运行 `python -B -m cli status --check --checks autoscaler` 可单独验收 B2。该项会切换控制方、校验运行身份和手动 scale 互斥，并回到 fixed 核对预留，不执行清空数据的 restore。默认八项保持原范围。
+通过[平台集成测试](../../integration/README.md)单独执行 `autoscaler` 场景，检查运行身份、手动伸缩互斥和切回 fixed 后的预留，保留业务数据。
 
 ## 证据与范围
 
 - 每次运行在 `course/.evidence/retail/<UTC>-<command>/` 留下独立证据；失败现场不覆盖，原集群验收证据保持原位置。
 - `--smoke` 是一次真实业务调用与数据库核验，支付/配送为模拟；不构成压测、扩缩容或正式对照实验。
-- `status`（无 `--check`）只读；`--check` 是破坏性验收，不是日常探针。
+- `status` 和 `status --check` 都只读集群。集成测试结果单独归档。
 - `course/.evidence/` 与 `course/.local/` 不入库；正式实验记录由 D 在 `course/docs/experiments/` 归档。
 - T01 自有功能验收、真实 B2 联调、S0 参数冻结、16GB 宿主机复现分别登记，不能以任一项替代其他项。
 - 离线测试：命令与放置规则见[代码空间](../../src/README.md)附录 B（`unittest discover`，测试与被测模块同包），不在此重复。

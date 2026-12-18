@@ -56,12 +56,8 @@ class CliContractTest(unittest.TestCase):
             ("deploy", "fixed", dict(mode="fixed", smoke=False)),
             ("deploy", "hpa --smoke", dict(mode="hpa", smoke=True)),
             ("deploy", "autoscaler", dict(mode="autoscaler", smoke=False)),
-            ("status", "", dict(check=False, checks=None)),
-            ("status", "--checks budget", dict(check=False, checks=["budget"])),
-            ("status", "--check", dict(check=True, checks=None)),
-            ("status", "--check --checks shared,persistence", dict(check=True, checks=["shared", "persistence"])),
-            ("status", "--check --checks autoscaler", dict(check=True, checks=["autoscaler"])),
-            ("status", "--check --checks restart-desktop", dict(check=True, checks=["restart-desktop"])),
+            ("status", "", dict(check=False)),
+            ("status", "--check", dict(check=True)),
             ("stop", "", {}),
             ("restore", "", {}),
             ("scale", "--service carts --replicas 0", dict(service="carts", replicas=0)),
@@ -102,6 +98,23 @@ class CliContractTest(unittest.TestCase):
                     parser.parse_args(line.split())
                 self.assertEqual(caught.exception.code, 2)
 
+    def test_removed_checks_point_to_integration_before_creating_session(self):
+        with mock.patch("cli.commands.deploy.context.DeployContext") as context:
+            for args in ("--checks", "--checks budget", "--check --checks shared,persistence",
+                         "--checks=autoscaler", "--check --checks restart-desktop"):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as caught:
+                        main(["status", *args.split()])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("integration.runner --cases", err.getvalue())
+            context.assert_not_called()
+
+    def test_status_help_only_describes_read_only_check(self):
+        with contextlib.redirect_stdout(io.StringIO()) as stream, self.assertRaises(SystemExit):
+            main(["status", "--help"])
+        self.assertIn("只读", stream.getvalue())
+        self.assertNotIn("--checks", stream.getvalue())
+
     def mock_environment(self):
         env = self.enterContext(mock.patch("cli.commands.deploy.context.DeployContext")).return_value
         env.docker_run.return_value = '[["driver-type","io.containerd.snapshotter.v1"]]'
@@ -117,7 +130,7 @@ class CliContractTest(unittest.TestCase):
             "paramsSha256": "params", "manifestSha256": "manifest",
             "controllerConfigSha256": "config", "controllerImageDigest": "sha256:controller",
         }
-        budget = {"businessQuota": {}, "controlReserved": {}, "nodeResources": []}
+        budget = {"passed": True, "businessQuota": {}, "controlReserved": {}, "nodeResources": []}
         result = rollout.DeploymentResult(identity=identity, verification={"mode": "autoscaler"})
         with (
             mock.patch.object(images, "prepare_images", return_value={"images": []}),
@@ -304,12 +317,20 @@ class LayerImportsTest(unittest.TestCase):
                     self.assertNotIn(node.attr, ("_control_plane", "kind_load"), where)
                     self.assertFalse(node.attr == "tools" and isinstance(node.value, ast.Attribute)
                                      and node.value.attr == "control", where)
-                elif isinstance(node, ast.Compare) and path.name == "selfcheck.py":
-                    if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
-                        for expr in node.comparators:
-                            self.assertFalse(isinstance(expr, ast.Attribute) and expr.attr == "stdout", where)
-                            self.assertFalse(isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
-                                             and expr.func.id == "str", where)
+
+    def test_src_packages_do_not_import_integration(self):
+        root = Path(__file__).resolve().parents[1]
+        for path in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    modules = [node.module]
+                else:
+                    continue
+                for module in modules:
+                    self.assertNotEqual(module.split(".")[0], "integration",
+                                        f"{path.relative_to(root)}:{node.lineno} imports {module}")
 
     def test_import_direction_and_command_isolation(self):
         """检查服务层的依赖方向、命令组之间的隔离，以及命令是否只导入服务的公共接口。"""
