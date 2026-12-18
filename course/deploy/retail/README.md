@@ -4,7 +4,7 @@
 
 ## 起点与边界
 
-- 起点：仓库根目录、Python 3.12+、Docker Desktop Linux 引擎已启用 containerd 镜像存储、`python -B -m cli status` 能读到已保留的三节点 kind 集群，`kubectl` 与 Kustomize 可用。
+- 使用 Python 3.12+、启用 containerd 镜像存储的 Docker Desktop Linux 引擎、已建好的三节点 kind 集群、`kubectl` 与 Kustomize。从仓库根目录进入 `course/src` 后运行本页的 `python -B -m cli` 命令。
 - `deploy`、`scale` 和 `restore` 在获取操作锁前检查宿主镜像存储。检查失败时可用普通 `status` 排查或用 `stop` 停止商城。存储切换注意事项见 [kind-cluster 前置条件](../../skills/kind-cluster/SKILL.md#前置条件)。
 - 集群本身的创建、预算校正与清理不在本目录，沿 [kind-cluster skill](../../skills/kind-cluster/SKILL.md) 执行。
 - **Docker Desktop 重启后先重校预算**：虚拟机 Capacity 可能变化，旧 `systemReserved` 会让 Allocatable 漂移；运行 `kind_cluster.py correct`，不要重建集群，也不要放宽平台校验。
@@ -23,13 +23,14 @@
 | `overlays/local/storage.yaml` | 三个 PVC 的存储类与容量 |
 | `overlays/local/app-config.yaml` | 应用配置：Catalog 内存、Orders 内存消息、Carts 建表开关、UI Service |
 | `overlays/local/backends.yaml` | DynamoDB Local、Redis、PostgreSQL 的副本策略、资源与 PVC 挂载 |
+| [overlays/local/lifecycle.yaml](overlays/local/lifecycle.yaml) | T04 的 `carts` 缩容退出钩子，已加入 Kustomize 补丁列表 |
 | `overlays/local/remove-unused.yaml` | 删除 MySQL、RabbitMQ 相关对象 |
 | `images.lock.json` | 按容器名排序的源引用、仓库摘要、本地标签和单平台配置摘要（生成物） |
 | [`../index.json`](../index.json) | 指针：集群、base、覆盖、上游锁、镜像锁、实验台、模式 |
 
 节点资源和 kind 版本沿用集群配置。候选伸缩服务需 S0 确认，尚未冻结。2026-12-04 用户已确认进入商城部署阶段，并明确允许：DaoCloud 拒绝 Catalog 后，本次可从官方仓库拉取业务镜像、DynamoDB Local、源码构建基础镜像与依赖；Redis/PostgreSQL 优先 DaoCloud。该授权不改变集群镜像与 kind 下载约定。脚本只访问渲染清单中的镜像源，临时失败仅重试同一源，不自动回退。
 
-`resources.yaml` 与 `lifecycle.yaml` 是预留调参槽位：业务资源规格和探针/preStop/宽限期需要改时再创建并加入 `kustomization.yaml` 的 `patches`；不提交空 patch 文件。`lifecycle.yaml` 当前只给连续性目标服务 `carts` 加 `preStop`（`sh -c "sleep 10"`），用于 T04 缩容退出；基线、理由与对照见 `course/docs/experiments/20261215-continuity-baseline/`。
+业务资源规格与生命周期的调参位置见[部署配置总纲](../README.md#4-调参导航)。`carts` 的 `preStop` 在缩容时延迟容器退出，为流量切换留出时间。正式对照各组使用同一份生命周期配置。
 
 商城与 Metrics Server 通过同一单平台归档入口导入 kind。每次镜像准备记录 `image-transport*.json`。命令日志保留拉取失败与超时部分输出。
 
@@ -55,18 +56,17 @@
 
 ## 主入口：`python -m cli`
 
-在 `course/src` 下执行：
+先从仓库根目录执行 `Set-Location course/src`。以下命令按需选用。首次部署或停机后保留数据重新启动，使用 `deploy fixed`。
 
 ```powershell
-Push-Location course/src
-
-# 首次安装或从停止态恢复 fixed 基线；已有环境幂等，不重置数据
 python -B -m cli deploy fixed
-
-# 当前模式、副本、控制用量与预算表
 python -B -m cli status
+python -B -m cli check
+```
 
-# 真实 UI 购物与 PostgreSQL 订单核验（会新增一笔演示订单）
+需要验证购物链路、手动伸缩或切换模式时，分别执行以下操作。`--smoke` 仅支持 `fixed` 和 `hpa`，会新增一笔演示订单。
+
+```powershell
 python -B -m cli deploy fixed --smoke
 
 # 仅 fixed 模式、无 HPA/控制器时改单个已登记业务服务
@@ -76,25 +76,20 @@ python -B -m cli scale --service carts --replicas 1
 # 切换控制方
 python -B -m cli deploy hpa
 python -B -m cli deploy fixed
-python -B -m cli deploy autoscaler   # 需同时检出 T03 控制器实现
-
-# 停止与恢复
-python -B -m cli stop
-python -B -m cli restore
-Pop-Location
+python -B -m cli deploy autoscaler
 ```
 
-预期：退出码 `0`；stdout 只有一个 JSON，`ok=true`，并带 `evidence`。`deploy`/`stop`/`restore`/`scale` 每次写独立证据目录 `course/.evidence/retail/<UTC>-<command>/`；失败时 `ok=false`，`error.evidence` 指向现场。
+`status` 成功表示已读取快照。确认环境就绪要看 `check` 的退出码和逐项结果。部署命令组成功时返回 `0`，stdout 输出含 `ok=true` 和 `evidence` 的 JSON。运行失败时检查 `error`，若有 `error.evidence`，可据此定位本次操作的证据目录。
 
 `deploy` 的关键行为：
 
 - 先渲染 `overlays/local`，从渲染结果派生 namespace、工作负载、PVC 与镜像，再准备镜像；不读独立清单。
 - 首次执行安装 namespace、Metrics Server、控制预留/配额、业务清单与 fixed 模式；已有环境同模式执行幂等恢复，不同模式先校验目标（HPA 需 Metrics API；autoscaler 需 T03 清单与镜像），校验失败保留原控制方。
 - 每次部署/切换在结果与状态记录中写入 `mode + version + digest + paramsSha256 + manifestSha256`。`paramsSha256` 来自目标模式参数文件；`manifestSha256` 覆盖渲染后的商城清单加目标模式对象，含探针、preStop、宽限期等生命周期字段；渲染清单同时保存在证据目录 `rendered-manifest.json`，可凭摘要回溯。
-- 切换顺序固定：目标校验 → 停旧控制方并确认 → 应用固定基线 → 启动新模式 → 断言只有一个副本控制方。中途失败记 `switch-failed`，不自动并启其他控制器。
-- `deploy fixed` 只停自动伸缩；`stop` 连业务与后端副本一起缩到 0（保留数据）；集群本身用 kind skill 的 cleanup。
+- 切换时先预检目标，确认旧控制方退出后交接预留、应用固定基线、启动新模式并核验控制权。首次直接部署自动模式时复用刚安装的固定基线。
+- 切换中途失败时，只有确认旧控制方退出、新控制方已清理且仍持有操作锁，才尝试恢复 `fixed`。恢复成功时记录 `ready` 和 `lastSwitchFailure`，原命令仍报切换失败。未恢复时会尝试写入 `switch-failed`。请结合 `switch-failure.json` 和 `cli status` 核对现场。
 
-JSON 契约与命令面细节见[代码空间](../../src/README.md)第 3 节；模式旧名 `B0`/`B1`/`B2` 仅作为输入别名，对应 `fixed`/`hpa`/`autoscaler`。
+命令参数和退出码见[部署命令说明](../../docs/modules/cli/deploy.md)。`B0`、`B1`、`B2` 是实验组名。`cli deploy` 只接受 `fixed`、`hpa`、`autoscaler`，省略模式时使用 `fixed`。
 
 ## 共同预算与模式
 
@@ -112,17 +107,30 @@ JSON 契约与命令面细节见[代码空间](../../src/README.md)第 3 节；�
 
 ## 停止、恢复与实验起点
 
+**日常停机和重新启动会保留业务数据。** `stop` 先停控制方，再将业务和后端副本缩到零，保留集群、命名空间、Service 与卷。重新部署 `fixed` 会按固定基线校正副本数，包括之前用 `scale` 手动调整过的副本。
+
 ```powershell
-# 停止商城：停控制方 → 全部工作负载副本置 0；保留 namespace、Service、PVC/PV、数据与集群
+# 停机
 python -B -m cli stop
 
-# 恢复：清空渲染清单登记的 PVC 内业务数据、幂等建表、回到 fixed；重复执行安全
+# 下次使用时重新启动
+python -B -m cli deploy fixed
+python -B -m cli check
+```
+
+**仅在需要清空登记卷内的业务数据、重置实验起点时使用 `restore`。** 首次重置若没有已保存的商品指纹，需要通过 Checkout 读取 Catalog。若商城已正常停机，先按上面的步骤启动并确认就绪。重置中断时，应排障后重试 `restore`，普通部署会拒绝绕过未完成的重置。
+
+```powershell
 python -B -m cli restore
 ```
 
-`restore` 顺序为：停止控制方 → 停止全部工作负载 → 停止后端 → 校验卷归属与挂载并等待残留维护 Job 退出 → 受控 Job 清理卷内数据 → 启动后端并幂等初始化表 → 启动业务 → 核对数据为空、商品指纹及 PVC/PV 身份不变。工作负载、后端类型和 PVC claim 从渲染清单派生，不再依赖卷映射文件。恢复失败保留阶段和证据，禁止启用 HPA/autoscaler；排障后可重复执行恢复。
+`restore` 按渲染清单确定工作负载和待清理的卷，分三步执行。
 
-`deploy` 和模式切换均不代替数据恢复。正式实验调用顺序为：恢复 → `status` 确认初始状态 → 切换目标模式 → 运行统一负载。`--smoke` 会产生演示订单，正式采集前须再次恢复。
+1. 核对 PVC/PV 绑定关系，取得商品指纹，记录 `restoring` 阶段。
+2. 停止控制方，将业务和后端副本缩到零，清理残留维护 Job。再次确认卷绑定未变后，逐卷启动维护 Job 清空业务数据。
+3. 启动后端，确保 DynamoDB 表存在，再按 `fixed` 基线启动业务并恢复控制预留。核对业务计数归零、商品指纹和卷身份未变后，记录 `ready`。重置过程中出错时会尝试记录 `restore-failed`。
+
+正式实验前核对重置结果和 `status` 快照，切换目标模式后用 `check` 确认就绪，再启动观测和统一负载。若执行过 `--smoke`，正式采集前须再次重置数据。
 
 ## 平台验收
 
@@ -142,7 +150,7 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 `cli deploy autoscaler` 在停止旧控制方之前执行 B2 预检：清单身份、单副本 Recreate、单进程容器、SA、公开入口、版本化镜像、与占位相同的 requests、内存 limit、SIGTERM 契约、镜像 ID 与工作节点存在性、服务端 dry-run。任一不满足即失败并保留当前模式。控制器必须确认 `SIGTERM-quiesce-before-exit`；平台停止时等待真实 Pod 退出，不能以期望副本为零代替停止确认。
 
-在包含 T03 实现的检出中，从 `course/src` 运行 `python -B -m cli deploy autoscaler`。首次构建需要可用的 Docker BuildKit 和锁定的 Python 3.12 slim 基础镜像。CLI 用源码、Dockerfile 和镜像锁的摘要标记 linux/amd64 镜像，核对两个 worker 的配置摘要，按需导入。fixed 和 hpa 可独立部署。只有骨架时无法通过镜像内的配置解析预检。
+从 `course/src` 运行 `python -B -m cli deploy autoscaler`。首次构建需要可用的 Docker BuildKit 和锁定的 Python 3.12 slim 基础镜像。CLI 用源码、Dockerfile 和镜像锁的摘要标记 linux/amd64 镜像，核对两个 worker 的配置摘要，按需导入。fixed 和 hpa 可独立部署。
 
 策略只编辑 [params.json](../control/autoscaler/params.json)。保留标有 PROVISIONAL 的开发值直至 S0。CLI 从商城清单派生业务命名空间，去掉占位参数并生成只读挂载的 `/etc/autoscaler/config.json`。商城 `version`、`digest` 跨组可比。B2 的 `paramsSha256` 覆盖完整策略，`manifestSha256` 还覆盖 ConfigMap 与控制器 Deployment。`controllerImageDigest` 对应镜像配置，`controllerConfigSha256` 是实际 UTF-8 配置字节摘要，启动时与 `/status` 核对。
 
@@ -161,7 +169,7 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 ## 已知限制
 
-- 16GB 宿主机复现、Windows 整机重启恢复、真实 B2 控制器与 S0 参数冻结不在本目录当前验证范围，状态统一见 TEAM.md。
+- 联调范围、待复验事项和正式实验准备进度见 [TEAM 平台当前状态](../../docs/TEAM.md#平台当前状态)。
 - local-path 依赖所在节点，不提供存储跨节点故障恢复；重建 kind 会丢失节点内数据。
 - 官方业务服务保留原规格，CPU 不设 limits；内存 limits 明确设置。
 - Metrics Server 的采集窗口由 [实验台参数](../lab/metrics.json) 的 `resolutionSeconds` 固定，HPA 诊断负载与 S0 数据不能混用。

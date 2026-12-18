@@ -1,6 +1,6 @@
 # 部署配置总纲（course/deploy）
 
-本目录是 T01 的部署配置根。目标只有一个：**K8s 对象和它们的值以 Kustomize YAML 为唯一真源，CLI 只保留实验策略与生成物，不再维护平行的 JSON 清单。**
+本目录是 T01 的部署配置根。商城对象以 Kustomize 渲染结果为准。CLI 根据实验台配置、模式参数和控制器模板生成各模式需要的控制资源。
 
 - 商城运行说明见 [retail/README.md](retail/README.md)；
 - 实验台组件与参数见 [lab/README.md](lab/README.md)；
@@ -84,31 +84,29 @@
 | 基础副本 | `retail/overlays/local/kustomization.yaml` 的 `replicas` 或 patch |
 | 镜像/tag/镜像源 | `retail/overlays/local/kustomization.yaml` 的 `images` |
 | 业务资源规格 | 新建 `retail/overlays/local/resources.yaml` 并加入 `patches` |
-| 探针/preStop/宽限期 | 新建 `retail/overlays/local/lifecycle.yaml` 并加入 `patches` |
+| 探针/preStop/宽限期 | 编辑已纳入 `patches` 的 [lifecycle.yaml](retail/overlays/local/lifecycle.yaml)，目前仅作用于 `carts` |
 | 应用配置/后端开关 | `retail/overlays/local/app-config.yaml` |
 | 后端资源/PVC | `retail/overlays/local/backends.yaml`、`storage.yaml` |
-| 伸缩目标 | `control/targets.json` |
+| 伸缩目标 | [targets.json](control/targets.json)，同步下方列出的固定副本和 B2 策略 |
 | fixed/HPA/autoscaler 参数 | `control/<mode>/params.json` |
 | 控制命名空间/预算/Lease/T03 指针 | `lab/control-plane.json` |
 | Metrics Server | `lab/metrics.json` + `lab/metrics-server.yaml` |
 | 证据目录 | `local.json` |
 
-`resources.yaml` 与 `lifecycle.yaml` 是预留槽位：首次需要时创建，不提交空 patch 文件（Kustomize 对空 patch 会报错）。`lifecycle.yaml` 已由 T04 首次使用（只给连续性目标 carts 加 preStop 延迟，避免缩容时端点摘除与进程退出之间的空窗导致连接挂起；基线/修正对照与理由见 `course/docs/experiments/20261215-continuity-baseline/`）。扩容目标名单只改 `control/targets.json`，同时同步 `control/fixed/params.json` 的 `replicas` 键（固定模式要求两者集合一致）；业务服务集合由 manifests 自动派生。
+`resources.yaml` 在首次需要覆盖业务资源时创建，不提交空补丁。生命周期补丁的验证要求见 [T04 连续性验证需求](../docs/tasks/T04_请求连续性探索需求.md#交付物与验收标准)。
 
 ## 5. 跨域边
 
-只有三条跨域依赖，均显式校验：
-
-1. `control/<mode>/params.json` 的 `reservationReplicas` → `lab` 的 `capacity-reservation` 副本；
-2. `lab/control-plane.json` 的 `controller` → [B2 部署模板和镜像锁](control/autoscaler/)，接入规则见[商城部署](retail/README.md#b2-交接契约)；
-3. `control/targets.json` → HPA 数量、RBAC 的 `deployments/scale` resourceNames、fixed 参数键集合。
+1. 各模式的 `reservationReplicas` 决定实验台预留副本数。
+2. `lab/control-plane.json` 的 `controller` 指向 [B2 部署模板和镜像锁](control/autoscaler/)，接入规则见[商城部署](retail/README.md#b2-交接契约)。
+3. 更换伸缩目标时，`targets.json` 的 `services` 必须来自渲染后的业务 Deployment。同步 [fixed 参数](control/fixed/params.json)的 `replicas` 键和 [B2 参数](control/autoscaler/params.json)的 `policy.services[].name`，三处服务集合必须一致。每个 B2 服务的副本上下限须与 [HPA 参数](control/hpa/params.json)一致。CLI 按目标名单生成 HPA 和 RBAC 中的 `deployments/scale` 授权范围。
 
 ## 6. 校验与命令
 
-- CLI 启动时校验指针、必填键、targets 唯一性；渲染后校验 namespace/quota 唯一、业务集合、镜像覆盖、PVC claim、固定副本键。
+- `Session` 加载索引和本次命令需要的配置，检查目标名单是否重复。部署命令组还校验完整部署配置。渲染时核对命名空间、配额、业务集合、镜像覆盖、PVC 和固定副本键，生成 B2 配置时核对服务集合及上下限。
 - 本地渲染检查：`kubectl kustomize course/deploy/retail/overlays/local`。
 - 离线测试：命令与放置规则见[代码空间](../src/README.md)附录 B（`unittest discover`，测试与被测模块同包），不在此重复。
-- 部署入口仍是 `python -B -m cli deploy fixed`；命令面与 JSON 输出契约不变。
+- 从 `course/src` 运行 `python -B -m cli deploy fixed`。查看快照用 `cli status`，核验当前就绪状态用 `cli check`，详见[部署命令](../docs/modules/cli/deploy.md)。
 
 ## 7. 生成物
 

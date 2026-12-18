@@ -9,9 +9,9 @@
 | 命令 | 影响 | 主要产出 |
 | --- | --- | --- |
 | `python -m cli status` | 只读查看模式、副本、HPA、控制器、控制用量与预算 | JSON、证据与 `budget.md` |
-| `python -m cli deploy [fixed/hpa/autoscaler]` | 准备镜像并安装、恢复或切换模式。缺省为 `fixed`，可加 `--smoke` 验证购物链路 | JSON、部署身份与证据 |
+| `python -m cli deploy [fixed/hpa/autoscaler]` | 准备镜像并安装、恢复或切换模式。缺省为 `fixed`。仅 `fixed`、`hpa` 支持 `--smoke`，会实际下单 | JSON、部署身份与证据 |
 | `python -m cli scale --service <名> --replicas <n>` | 调整单个已登记服务，等待就绪。仅限 fixed、无 HPA 和控制器，且不与部署并发 | JSON、触发消息与证据 |
-| `python -m cli stop` | 先停控制方，再把业务与后端副本缩到 0。保留 PVC、PV、namespace 与数据 | JSON、状态 |
+| `python -m cli stop` | 先停控制方，再把业务与后端副本缩到 0。保留卷、命名空间与数据，下次用 `deploy fixed` 启动 | JSON、状态 |
 | `python -m cli restore` | **清空已登记卷内的业务数据**，回到 fixed 模式 | JSON |
 | `python -m cli check` | 只读核验商城当前是否就绪 | JSON、现场快照与逐项检查结果 |
 
