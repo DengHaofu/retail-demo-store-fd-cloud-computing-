@@ -1,4 +1,4 @@
-"""按 fixed 模式的参数设置各伸缩目标的副本数，并确认没有自动控制器运行。"""
+"""校验固定副本参数，基线安装完成后确认没有自动控制器运行。"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -15,12 +15,6 @@ def check(control: Control) -> Mapping[str, object]:
 
 def start(control: Control) -> Mapping[str, object]:
     control.check_lease()
-    params = fixed_params(control)
-    for name, count in params["replicas"].items():  # type: ignore[union-attr]
-        control.check_lease()
-        control.cluster.scale("deployment", name, int(count), namespace=control.namespace)
-    for name in control.targets:
-        control.cluster.wait_workload("deployment", name, namespace=control.namespace)
     return assert_only_owner(control, "fixed")
 
 

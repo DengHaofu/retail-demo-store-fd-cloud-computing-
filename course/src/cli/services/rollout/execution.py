@@ -33,7 +33,7 @@ def _record_identity(ops: Rollout, spec: DeploymentSpec, *, recovered: bool = Fa
     ops.record_phase("ready", **identity, error=None)
 
 
-def _handoff(ops: Rollout, spec: DeploymentSpec) -> DeploymentResult:
+def _handoff(ops: Rollout, spec: DeploymentSpec, *, baseline_installed: bool = False) -> DeploymentResult:
     control = ops.control
     target = spec.mode
     driver = moderegistry()[target]
@@ -52,7 +52,9 @@ def _handoff(ops: Rollout, spec: DeploymentSpec) -> DeploymentResult:
         stop_controllers(control)
         stopped = True
         set_reservation(control, target)
-        install_baseline(ops, spec.baseline)
+        # 仅首次安装在同一租约下刚验证过基线。切换和失败恢复仍需重新安装。
+        if not baseline_installed:
+            install_baseline(ops, spec.baseline)
         driver.start(control)
         verification = verify_deployment(ops, target=target)
         _record_identity(ops, spec)
@@ -114,7 +116,7 @@ def apply_deployment(plan: DeploymentPlan, *, ops: Rollout) -> DeploymentResult:
         install_baseline(ops, spec.baseline)
         moderegistry()["fixed"].start(control)
         if spec.mode != "fixed":
-            return _handoff(ops, spec)
+            return _handoff(ops, spec, baseline_installed=True)
     else:
         return _handoff(ops, spec)
     verification = verify_deployment(ops, target=spec.mode)

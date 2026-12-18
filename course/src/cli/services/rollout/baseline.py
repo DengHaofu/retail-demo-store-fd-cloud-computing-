@@ -100,6 +100,21 @@ def preflight(ops: Rollout, items: Sequence[Mapping], *, switching: bool = False
     return result
 
 
+def _initialize_replicas(control: Control, business: Sequence[Mapping]) -> None:
+    """渲染后的基线已含 fixed 参数。手动伸缩可影响任何业务服务，只修正仍有差异的副本数。"""
+    expected = {obj["metadata"]["name"]: obj["spec"].get("replicas", 1) for obj in business}
+    deployments = control.cluster.get("deployment", namespace=control.namespace)["items"]
+    actual = {obj["metadata"]["name"]: obj["spec"].get("replicas", 1) for obj in deployments}
+    require(expected.keys() <= actual.keys(), "Missing business deployment after applying baseline")
+    for name, count in expected.items():
+        if actual[name] != count:
+            require(live_mode(control) == "fixed", "Cannot initialize replicas with an active controller")
+            control.check_lease()
+            control.cluster.scale("deployment", name, count, namespace=control.namespace)
+    for name, count in expected.items():
+        control.cluster.wait_workload("deployment", name, namespace=control.namespace, replicas=count)
+
+
 def install_baseline(ops: Rollout, items: Sequence[Mapping]) -> dict:
     """先部署后端，等后端就绪后检查并按需创建 DynamoDB 表，最后部署业务服务。"""
     control = ops.control
@@ -117,8 +132,7 @@ def install_baseline(ops: Rollout, items: Sequence[Mapping]) -> dict:
     control.cluster.apply(business, dry_run=True)
     control.check_lease()
     control.cluster.apply(business, dry_run=False)
-    for name in ops.catalog.business_services:
-        control.cluster.wait_workload("deployment", name, namespace=control.namespace)
+    _initialize_replicas(control, business)
     result = verify_baseline(ops)
     control.save("verify-baseline", result)
     return result
