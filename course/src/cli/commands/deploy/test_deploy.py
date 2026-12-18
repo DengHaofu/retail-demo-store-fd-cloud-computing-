@@ -19,7 +19,7 @@ class ImageStoreTests(unittest.TestCase):
         self.assertNotIn(b'\r', settings.image_lock_path.read_bytes())
 
     def test_classic_store_rejected_before_mutation(self):
-        with patch('cli.commands.deploy.DeployContext') as factory:
+        with patch('cli.commands.deploy.context.DeployContext') as factory:
             env = factory.return_value
             env.docker_run.return_value = '[["Backing Filesystem","extfs"]]'
             operation = MagicMock()
@@ -32,7 +32,7 @@ class ImageStoreTests(unittest.TestCase):
             operation.assert_called_once_with(env)
 
     def test_diagnostics_and_stop_do_not_require_containerd(self):
-        with patch('cli.commands.deploy.DeployContext') as factory:
+        with patch('cli.commands.deploy.context.DeployContext') as factory:
             for command in ('status', 'stop'):
                 self.assertTrue(command_run(command, lambda env: True))
             factory.return_value.docker_run.assert_not_called()
@@ -41,7 +41,7 @@ class ImageStoreTests(unittest.TestCase):
 class DeploymentCommandTests(unittest.TestCase):
     def test_status_uses_recorded_identity_even_after_checkout_change(self):
         identity = dict(mode='hpa', version='v1', digest='store', paramsSha256='p', manifestSha256='m')
-        with patch('cli.commands.deploy.DeployContext') as factory:
+        with patch('cli.commands.deploy.context.DeployContext') as factory:
             result = command_run('status', lambda env: {'mode': 'hpa', 'recordedState': identity})
             factory.return_value.state.assert_not_called()
             for key, value in identity.items():

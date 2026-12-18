@@ -127,8 +127,8 @@ class HpaCleanupTest(unittest.TestCase):
 
 class AutoscalerAcceptanceTest(unittest.TestCase):
     def setUp(self):
-        self.env = MagicMock(targets=["catalog"])
-        self.env.settings.targets = self.env.targets
+        self.env = MagicMock()
+        self.env.settings.targets = ["catalog"]
         self.running = {
             "controller": {"healthy": True, "ready": 1, "pods": ["pod"], "configSha256": "cfg"},
             "recordedState": {"controllerConfigSha256": "cfg"}, "hpas": [],
@@ -138,11 +138,11 @@ class AutoscalerAcceptanceTest(unittest.TestCase):
         self.enterContext(patch.object(selfcheck.deploy, "verify", return_value={"mode": "fixed"}))
         self.switch = self.enterContext(patch.object(selfcheck.deploy, "switch", side_effect=[self.running, restored]))
         self.scale = self.enterContext(patch.object(
-            selfcheck.scale, "scale_service", side_effect=ScaleRejected("拒绝伸缩"),
+            selfcheck.workloads, "scale_service", side_effect=ScaleRejected("拒绝伸缩"),
         ))
 
     def test_autoscaler_check_rejects_manual_scale_then_restores_fixed_without_data_reset(self):
-        with patch.object(selfcheck.restore_module, "restore_data") as reset:
+        with patch.object(selfcheck.workloads, "restore_data") as reset:
             result = selfcheck.check(self.env, ["autoscaler"])
         self.assertEqual(self.switch.call_args_list, [call(self.env, "autoscaler"), call(self.env, "fixed")])
         self.scale.assert_called_once_with(self.env, "catalog", 1)

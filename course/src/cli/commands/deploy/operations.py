@@ -1,15 +1,21 @@
-"""从命令上下文中提取配置、集群客户端和回调，供镜像准备和部署服务使用。"""
+"""从命令上下文中提取配置、集群客户端和回调，供镜像准备、商城探针和部署服务使用。"""
 from functools import cache, partial
 
 from cli.services import images, probes, rollout, state
 
 from . import DeployContext
-from .probes import tools as probe_tools
+
+
+def probe_tools(env: DeployContext) -> probes.ProbeTools:
+    return probes.ProbeTools(
+        cluster=env.cluster, namespace=env.namespace, forward=env.forward,
+        save=env.save, write_text=env.write_text, check_lease=env.check_lease,
+    )
 
 
 def image_tools(env: DeployContext, *, controller_available: bool = True) -> images.ImageTools:
     return images.image_tools(
-        env.settings, env.container_images, docker_run=env.docker_run, run_logged=env.run_logged,
+        env.settings, env.catalog().container_images, docker_run=env.docker_run, run_logged=env.run_logged,
         log=env.log, save=env.save, check_lease=env.check_lease, controller_available=controller_available,
     )
 
@@ -17,7 +23,7 @@ def image_tools(env: DeployContext, *, controller_available: bool = True) -> ima
 def control(env: DeployContext, tools: images.ImageTools | None = None) -> rollout.Control:
     return rollout.Control(
         cluster=env.cluster, namespace=env.namespace, control_plane=env.settings.control_plane,
-        targets=env.targets, params=cache(env.params), check_lease=env.check_lease,
+        targets=env.settings.targets, params=cache(env.settings.params), check_lease=env.check_lease,
         save=env.save, tools=tools if tools is not None else image_tools(env),
     )
 

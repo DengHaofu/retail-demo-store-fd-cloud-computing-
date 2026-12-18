@@ -12,7 +12,7 @@ from lib.storage import iter_jsonl
 
 from .shared.events import normalize_k8s_event, parse_since
 from .runtime import DEFAULT_EXECUTOR, Session, utc_now
-from .shared.resources import pod_ready
+from .shared.resources import endpoint_count, pod_fields, replica_counts
 
 
 class ServicesView(TypedDict):
@@ -51,13 +51,6 @@ def _parse_ts(value: object) -> datetime | None:
         return None
 
 
-def _endpoints(session: Session, service: str) -> int | None:
-    obj = session.cluster.get_optional("endpoints", service, session.namespace)
-    if not obj:
-        return None
-    return sum(len(subset.get("addresses", [])) for subset in obj.get("subsets", []))
-
-
 def _latest_windows(records_dirs: Sequence[Path]) -> dict[str, dict]:
     """各服务在指定记录目录内最近一条 valid=true 的 cluster 窗口记录。"""
     latest: dict[str, dict] = {}
@@ -92,7 +85,6 @@ def query_services(session: Session, *, records_dirs: Sequence[Path] = ()) -> Se
     services = []
     for name in sorted(deployments):
         deployment = deployments[name]
-        status = deployment.get("status", {})
         selector = deployment["spec"]["selector"]["matchLabels"]
         pods = session.cluster.get("pods", namespace=session.namespace,
                                    selector=",".join(f"{k}={v}" for k, v in selector.items()))["items"]
@@ -105,12 +97,8 @@ def query_services(session: Session, *, records_dirs: Sequence[Path] = ()) -> Se
         entry = {
             "service": name,
             "target": name in session.targets,
-            "replicas": {
-                "desired": deployment["spec"].get("replicas", 1),
-                "actual": status.get("replicas", 0),
-                "ready": status.get("readyReplicas", 0),
-            },
-            "endpoints": _endpoints(session, name),
+            "replicas": replica_counts(deployment),
+            "endpoints": endpoint_count(session.cluster, session.namespace, name),
             "usage": {
                 "valid": bool(pod_names) and len(used) == len(pod_names),
                 "cpuMilli": cpu_milli,
@@ -161,27 +149,14 @@ def query_pods(session: Session, service: str) -> PodsView:
         usage = {}
     items = []
     for pod in sorted(pods, key=lambda item: item["metadata"]["name"]):
-        metadata = pod["metadata"]
-        status = pod.get("status", {})
-        uid = metadata["uid"]
-        restarts = sum(int(container.get("restartCount", 0))
-                       for container in status.get("containerStatuses", []))
-        pod_usage_entry = usage.get(metadata["name"])
+        fields = pod_fields(pod, usage)
+        counter = counters.get(fields["uid"], {})
         items.append({
-            "pod": metadata["name"],
-            "uid": uid,
-            "node": pod.get("spec", {}).get("nodeName"),
-            "phase": status.get("phase"),
-            "ready": pod_ready(pod),
-            "terminating": bool(metadata.get("deletionTimestamp")),
-            "restarts": restarts,
-            "startedAt": status.get("startTime"),
-            "requestsTotal": counters.get(uid, {}).get("requestsTotal"),
-            "requestsValid": bool(counters.get(uid, {}).get("valid")),
-            **({"requestsError": counters[uid]["error"]}
-               if counters.get(uid, {}).get("error") else {}),
-            "cpuMilli": pod_usage_entry["cpuMilli"] if pod_usage_entry else None,
-            "memoryMi": pod_usage_entry["memoryMi"] if pod_usage_entry else None,
+            **fields,
+            "startedAt": pod.get("status", {}).get("startTime"),
+            "requestsTotal": counter.get("requestsTotal"),
+            "requestsValid": bool(counter.get("valid")),
+            **({"requestsError": counter["error"]} if counter.get("error") else {}),
         })
     return {"service": service, "namespace": session.namespace, "pods": items,
             "note": "requestsTotal 是 Pod 启动以来业务路由的累计计数；"

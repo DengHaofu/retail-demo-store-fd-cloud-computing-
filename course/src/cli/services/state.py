@@ -10,7 +10,7 @@ from lib.config import ConfigError
 from lib.kubernetes import Cluster, effective_requests, quantity
 
 from . import require
-from .shared.resources import control_mode_from_resources, read_control_resources
+from .shared.resources import control_mode_from_resources, read_control_resources, replica_counts
 from .shared.settings import ProjectSettings
 
 if TYPE_CHECKING:
@@ -125,13 +125,7 @@ def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> 
     controller = controller_snapshot(cluster, control_ns, obj, pods)
     controller["usage"] = [row for row in usage["samples"]
                            if row["namespace"] == control_ns and row["pod"].startswith(settings.controller + "-")]
-    replicas = {}
-    for workload in workloads + stateful:
-        replicas[workload["metadata"]["name"]] = {
-            "desired": workload["spec"].get("replicas", 1),
-            "actual": workload.get("status", {}).get("replicas", 0),
-            "ready": workload.get("status", {}).get("readyReplicas", 0),
-        }
+    replicas = {item["metadata"]["name"]: replica_counts(item) for item in workloads + stateful}
     return {
         "mode": control_mode_from_resources(hpas, obj, pods, settings.targets),
         "hpas": [{

@@ -32,7 +32,7 @@ flowchart TB
 | --- | --- |
 | [settings](../../src/cli/services/shared/settings.py) | 根据部署索引按需读取项目配置，解析路径和模式参数 |
 | [guard](../../src/cli/services/shared/guard.py) | 校验集群与命名空间归属，管理 Lease，读写平台操作记录 |
-| [resources](../../src/cli/services/shared/resources.py) | 识别业务服务，判断 Pod 就绪状态和当前副本控制模式 |
+| [resources](../../src/cli/services/shared/resources.py) | 识别业务服务和副本控制模式，统一转换 Pod 基础字段、容器重启次数、就绪地址数与工作负载副本状态 |
 | [events](../../src/cli/services/shared/events.py) | 将 Kubernetes 事件、Pod 状态变化和控制器决策日志转换为统一的事件记录 |
 
 | 服务 | 职责 |
@@ -50,7 +50,7 @@ flowchart TB
 | [records](../../src/cli/services/records.py) | `summarize` 汇总一次运行的记录并写入摘要，不检索其他运行 |
 
 - `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。
-- 部署命令组由 `DeployContext` 持有本次命令的 `Session`。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。普通 `status` 也保留诊断证据，只有变更操作才需要获取锁。
+- 部署命令组由 [DeployContext](../../src/cli/commands/deploy/context.py) 持有本次命令的 `Session`，命令直接从 `settings` 读取配置，从 `catalog()` 获取缓存的商城目录。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。普通 `status` 也保留诊断证据，只有变更操作才需要获取锁。
 
 ## 输出与退出码
 

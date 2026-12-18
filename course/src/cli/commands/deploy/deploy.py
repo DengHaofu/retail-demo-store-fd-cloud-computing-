@@ -1,11 +1,11 @@
 """在持有操作锁期间执行部署，保存证据，并按需运行购物流程冒烟测试。"""
 from __future__ import annotations
 
-from cli.services import images, manifests, probes, rollout
+from cli.services import images, manifests, probes, require, rollout
+from cli.services.shared.settings import mode_name
 
-from . import DeployContext, command_run, mode_name, require, status
-from .operations import deployment, image_tools, live_mode
-from .probes import tools as probe_tools
+from . import DeployContext, command_run, status
+from .operations import deployment, image_tools, live_mode, probe_tools
 
 
 def _apply(env: DeployContext, target: str, *, exercise_switch: bool = False,
@@ -16,7 +16,7 @@ def _apply(env: DeployContext, target: str, *, exercise_switch: bool = False,
     current.validate()
     prepared = images.prepare_images(tools, mode=target, reuse_retail=exercise_switch)
     spec = manifests.render_manifest(target, prepared, catalog=ops.catalog, control=ops.control,
-                                     version=str(env.upstream["tag"]))
+                                     version=str(env.settings.upstream["tag"]))
     env.save("rendered", spec.baseline)
     plan = rollout.plan_deployment(spec, current, exercise_switch=exercise_switch)
     return rollout.apply_deployment(plan, ops=ops), prepared
