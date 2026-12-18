@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from cli.services import ServiceError, state
+from cli.services import state
 from lib.kubernetes import Cluster
 
 
@@ -42,6 +42,19 @@ class PlatformSnapshotTests(unittest.TestCase):
         self.cluster.apply.assert_not_called()
         self.cluster.scale.assert_not_called()
 
+    def test_terminating_controller_keeps_diagnostics_even_when_http_probes_pass(self):
+        controller = {"spec": {"replicas": 1}, "status": {"replicas": 1, "readyReplicas": 1}}
+        pod = {"metadata": {"name": "b2", "uid": "u", "deletionTimestamp": "now"},
+               "spec": {"containers": [{"image": "local", "ports": [{"containerPort": 80}]}]},
+               "status": {"containerStatuses": [{"imageID": "digest"}],
+                          "conditions": [{"type": "Ready", "status": "True"}]}}
+        self.cluster.get_raw.side_effect = [{"configSha256": "cfg", "lastSuccessAt": "now", "lastCycle": {"ok": True}},
+                                            {"ok": True}, {"ok": True}]
+        info = state.controller_snapshot(self.cluster, "control", controller, [pod])
+        self.assertFalse(info["healthy"])
+        self.assertEqual(info["imageID"], "digest")
+        self.assertEqual(info["configSha256"], "cfg")
+
     def test_only_matching_recorded_identity_can_be_published(self):
         recorded = {"mode": "hpa", "version": "old-checkout", "digest": "stored",
                     "paramsSha256": "p", "manifestSha256": "m", "phase": "ready"}
@@ -62,6 +75,81 @@ class PlatformSnapshotTests(unittest.TestCase):
             self.assertEqual(state.status_mode("fixed", {"phase": phase}), phase)
             for mode in ("hpa", "autoscaler", "CONFLICT", "missing"):
                 self.assertEqual(state.status_mode(mode, {"phase": phase}), mode)
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.catalog = SimpleNamespace(workload_names={"carts", "db"}, business_services=["carts"],
+                                       restore_volumes=[{"claim": "db-data"}])
+        self.snapshot = {
+            "mode": "fixed", "recordedState": {"phase": "ready", "mode": "fixed"},
+            "replicas": {"carts": {"desired": 2, "actual": 2, "ready": 2},
+                         "db": {"desired": 1, "actual": 1, "ready": 1}},
+            "metricsApiInstalled": True,
+        }
+        self.facts = {"nodes_ready": True, "claims": {"db-data": "Bound"}, "endpoints": {"carts": 2},
+                      "targets": ["carts"], "metrics_available": True, "budget": {"passed": True}, "errors": {}}
+
+    def checks(self, **overrides):
+        return state.check_status(self.snapshot, self.catalog, **{**self.facts, **overrides})
+
+    def test_legal_manual_scale_does_not_require_fixed_baseline(self):
+        checks = self.checks(metrics_available=False)
+        self.assertTrue(all(row["passed"] for row in checks.values()))
+        self.assertIn("warning", checks["metrics"])
+
+    def test_stopped_zero_replicas_and_missing_workloads_are_not_ready(self):
+        self.snapshot["recordedState"]["phase"] = "stopped"
+        self.snapshot["replicas"] = {"carts": {"desired": 0, "actual": 0, "ready": 0}}
+        result = self.checks()
+        self.assertIn("stopped", result["ownership"]["reason"])
+        self.assertIn("carts", result["workloads"]["reason"])
+        self.assertIn("db missing", result["workloads"]["reason"])
+        self.assertIn("warning", result["metrics"])
+
+    def test_conflict_and_failed_stale_or_missing_record_are_not_ready(self):
+        for mode, recorded in (("CONFLICT", {"phase": "ready", "mode": "CONFLICT"}),
+                               ("fixed", {}), ("fixed", {"phase": "ready", "mode": "hpa"}),
+                               *(("fixed", {"mode": "fixed", "phase": phase}) for phase in
+                                 ("switching", "switch-failed", "restoring", "restore-failed"))):
+            with self.subTest(mode=mode, recorded=recorded):
+                self.snapshot.update(mode=mode, recordedState=recorded)
+                self.assertFalse(self.checks()["ownership"]["passed"])
+
+    def test_independent_failures_and_missing_vs_empty_endpoints(self):
+        self.snapshot["replicas"]["db"]["ready"] = 0
+        result = self.checks(nodes_ready=False, claims={}, endpoints={"carts": None},
+                             budget={"passed": False, "reason": "over budget"})
+        for key in ("cluster", "workloads", "storage", "endpoints", "budget"):
+            self.assertFalse(result[key]["passed"])
+        self.assertIn("missing", result["endpoints"]["reason"])
+        self.assertIn("no ready addresses", self.checks(endpoints={"carts": 0})["endpoints"]["reason"])
+        self.assertIn("Pending", self.checks(claims={"db-data": "Pending"})["storage"]["reason"])
+
+    def test_hpa_needs_metrics_and_both_positive_conditions(self):
+        self.snapshot.update(mode="hpa", recordedState={"phase": "ready", "mode": "hpa"})
+        hpa = {"name": "carts-cpu", "desired": 2,
+               "conditions": [{"type": k, "status": "True"} for k in ("AbleToScale", "ScalingActive")]}
+        self.snapshot["hpas"] = [hpa]
+        self.assertTrue(self.checks()["controller"]["passed"])
+        self.assertFalse(self.checks(metrics_available=False)["metrics"]["passed"])
+        for conditions in ([], hpa["conditions"][:1], hpa["conditions"][1:],
+                           [hpa["conditions"][0], {"type": "ScalingActive", "status": "False"}]):
+            self.snapshot["hpas"] = [{**hpa, "conditions": conditions}]
+            self.assertFalse(self.checks()["controller"]["passed"])
+
+    def test_b2_needs_single_healthy_instance_matching_configuration_and_metrics(self):
+        recorded = {"phase": "ready", "mode": "autoscaler", "controllerConfigSha256": "cfg"}
+        controller = {"desired": 1, "actual": 1, "ready": 1, "healthy": True, "pods": ["a"],
+                      "lastSuccessAt": "now", "configSha256": "cfg"}
+        self.snapshot.update(mode="autoscaler", controller=controller, recordedState=recorded)
+        self.assertTrue(self.checks()["controller"]["passed"])
+        self.assertFalse(self.checks(metrics_available=False)["metrics"]["passed"])
+        for change in ({"actual": 2}, {"pods": ["a", "b"]}, {"healthy": False}, {"lastSuccessAt": None},
+                       {"configSha256": "other"}):
+            with self.subTest(change=change):
+                self.snapshot["controller"] = {**controller, **change}
+                self.assertFalse(self.checks()["controller"]["passed"])
 
 
 def _resource_pod(name, namespace, cpu, *, node="worker", phase="Running"):
@@ -96,6 +184,7 @@ class BudgetTests(unittest.TestCase):
 
     def test_control_reservation_and_business_quota_are_counted_once(self):
         report = state.read_budget(self.cluster, self.settings, self.catalog)
+        self.assertTrue(report["passed"])
         self.cluster.read_resources.assert_called_once_with(namespace="store", deployments=["carts"])
         self.assertEqual(report["businessQuota"], self.quota)
         self.assertEqual(report["controlReserved"], self.settings.control_plane["controlRequests"])
@@ -106,8 +195,12 @@ class BudgetTests(unittest.TestCase):
     def test_effective_other_requests_consume_budget_and_diagnostics_survive_failure(self):
         self.quota["requests.cpu"] = "1501m"
         observed = []
-        with self.assertRaisesRegex(ServiceError, "Shared cpu budget"):
-            state.read_budget(self.cluster, self.settings, self.catalog, on_resources=observed.append)
+        self.quota["requests.memory"] = "2Gi"
+        report = state.read_budget(self.cluster, self.settings, self.catalog, on_resources=observed.append)
+        self.assertFalse(report["passed"])
+        self.assertIn("Shared cpu budget", report["reason"])
+        self.assertIn("Shared memory budget", report["reason"])
+        self.assertEqual(report["businessQuota"], self.quota)
         self.assertEqual(observed, [self.resources])
 
 

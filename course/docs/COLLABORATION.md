@@ -19,7 +19,8 @@
 | `course/docs/experiments/` | D 主笔；meta 条件由 A/B/C 提供 | 在自己负责的目录内写入，不改已归档目录 |
 | `course/docs/TEAM.md` | A 维护、D 复核 | 涉及分工变更须两人确认 |
 | `course/docs/COLLABORATION.md` | D | 全员可提修改建议 |
-| `course/src/cli/commands/deploy/`（部署、模式、恢复、自检、`scale`） | A | 只经命令行调用，不改内部实现；`scale` 与控制器、`deploy` 不并发 |
+| `course/src/cli/commands/deploy/`（部署、模式、恢复、只读核验、`scale`） | A | 只经命令行调用，不改内部实现；`scale` 与控制器、`deploy` 不并发 |
+| `course/integration/` | A 负责 T01 真实平台验收和夹具 | 在独占时段使用隔离的开发命名空间与独立状态记录。场景通过 CLI 操作平台，夹具访问边界见[代码空间](../src/README.md) |
 | `course/src/cli/commands/query/`（服务级与 Pod 级只读视图、事件流） | B | 只读，不改集群；T04/T05 与评测层经此取数，不直接调集群 API |
 | `course/src/cli/commands/observe/`（采样、事件归一、导出） | B | 记录字段按 T02 字段字典；前台运行写记录，不设常驻服务 |
 | `course/src/cli/commands/load/`（四阶段压测、压测端记录） | B | 负载档位由 T05 标定给出，脚本不写死；压测位置三组一致 |
@@ -59,7 +60,7 @@
 | --- | --- | --- | --- |
 | `course/docs/log/` | 一次 PR / 一个功能一条记录 | 每人自己 | 是 |
 | `course/docs/experiments/` | 一组实验条件一个目录 | D 主笔，A/B/C 提供片段 | 是（只 `meta` / `result` / `notes` / 图） |
-| `course/.evidence/` | 环境验收产物（`check`/`build` 输出） | A | 否 |
+| `course/.evidence/` | 环境验收产物（集群构建、诊断与平台集成测试证据） | A | 否 |
 
 - 两类记录的命名、模板与写入规则分别在 [log/README.md](log/README.md) 与 [experiments/README.md](experiments/README.md)，本节只定位置与归属，不重复格式。
 - 实验编号由 D 统一分配并写入 `meta.md`；共用数据字段按 [TEAM.md](TEAM.md) 的接口约定，不在此另立一套。

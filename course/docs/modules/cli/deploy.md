@@ -2,7 +2,7 @@
 
 [CLI 契约](../cli.md) · [源码](../../../src/cli/commands/deploy/) · [部署配置总纲](../../../deploy/README.md)
 
-部署、状态、验收、恢复、单服务伸缩和停止入口已实现。在 `course/src` 下按需运行。集群创建、预算校正和清理由 [kind-cluster](../../../skills/kind-cluster/SKILL.md) 负责。部署前会核对节点身份、Allocatable 和 Ready，失败即停。切入 `autoscaler` 还需 T03 控制器清单与镜像就绪，依赖缺失时会在停止旧控制方前报错。
+部署、状态、就绪核验、恢复、单服务伸缩和停止入口已实现。在 `course/src` 下按需运行。集群创建、预算校正和清理由 [kind-cluster](../../../skills/kind-cluster/SKILL.md) 负责。部署前会核对节点身份、Allocatable 和 Ready，失败即停。切入 `autoscaler` 还需 T03 控制器清单与镜像就绪，依赖缺失时会在停止旧控制方前报错。
 
 ## 命令与影响
 
@@ -13,12 +13,13 @@
 | `python -m cli scale --service <名> --replicas <n>` | 调整单个已登记服务，等待就绪。仅限 fixed、无 HPA 和控制器，且不与部署并发 | JSON、触发消息与证据 |
 | `python -m cli stop` | 先停控制方，再把业务与后端副本缩到 0。保留 PVC、PV、namespace 与数据 | JSON、状态 |
 | `python -m cli restore` | **清空已登记卷内的业务数据**，回到 fixed 模式 | JSON |
-| `python -m cli status --check [--checks a,b]` | **破坏性平台验收**，按选项执行检查 | JSON、证据与预算报告 |
+| `python -m cli check` | 只读核验商城当前是否就绪 | JSON、现场快照与逐项检查结果 |
 
-只看当前环境时运行以下命令。
+以下两个入口都只读集群，不获取操作锁、不检查宿主镜像存储。诊断证据仍保存在本地。
 
 ```powershell
 python -B -m cli status
+python -B -m cli check
 ```
 
 下列操作会改动集群，每行是独立示例。`deploy fixed` 停止自动伸缩并应用固定基线，`stop` 还会停止业务。删除集群使用 kind-cluster 的清理流程。
@@ -31,19 +32,15 @@ python -B -m cli deploy autoscaler
 python -B -m cli stop
 ```
 
-**验收前先确认实验排期和数据可清理。** 默认验收包含模式切换、两条 HPA 负载、节点重启和业务数据清理。用 `--checks` 选择常规检查子集时，收尾仍会切回 fixed，检测到业务数据会调用恢复清理。宿主级 `restart-desktop` 需要单独显式选择，默认不执行。
+## 状态与就绪
 
-```powershell
-python -B -m cli status --check
-python -B -m cli status --check --checks shared,persistence
-python -B -m cli status --check --checks restart-desktop
-```
+`status` 成功表示可以取得诊断数据。即使业务命名空间缺失、平台停机或资源预算超限，也能查看相应状态。预算超限时报告含 `passed=false` 和 `reason`。部署仍会拒绝超预算。
 
-**`autoscaler` 专项验收** 需要从就绪的 fixed 环境单独执行。它会切入自研控制器，检查运行身份和手动伸缩互斥，再回到 fixed 核对预留，保留业务数据。准备条件与恢复方式见 [`autoscaler` 交接契约](../../../deploy/retail/README.md#b2-交接契约)。
+`check` 在同一轮快照上核对节点、当前控制方与操作阶段、工作负载、PVC、业务 Service 的就绪地址、资源预算和指标。命名空间缺失时只报告节点和控制方。固定模式允许缺指标并给出告警，自动模式还要求指标和对应控制器正常。伸缩后按现场期望副本判断，必需服务为零副本时判为未就绪。副本是否符合固定基线由部署流程另行核验。
 
-```powershell
-python -B -m cli status --check --checks autoscaler
-```
+- 就绪返回 0，保留实际 `mode`，附 `passed` 和 `checks`。每项包含 `passed`，失败或告警时附 `reason` 或 `warning`。
+- 未就绪或读取失败返回 1。沿 `error.evidence` 查看已保存的 `snapshot.json` 和 `checks.json`。快照本身无法读取时查看失败信息和命令日志。
+- 旧 `status --check` 和 `status --checks` 均在参数解析时返回 2。只读就绪核验改用 `cli check`，成功和失败响应中的 `command` 均为 `check`。需要验证真实场景的脚本请改用[独立集成测试](../../../integration/README.md)，核对报告中的实际完成项。
 
 ## 模式与部署身份
 
@@ -72,15 +69,15 @@ python -B -m cli status --check --checks autoscaler
 - 安装或切换中的固定基线由 `verify_baseline` 核对工作负载、PVC、就绪副本和运行镜像，写入 `verify-baseline.json`。此时目标控制器可以尚未启动。
 - 部署完成、复用、切换失败后恢复 fixed 和独立验收共用 `verify_deployment`。它还核对唯一控制方和模式配置，通过后保存 `verify-result.json`。目标切换失败时应同时查看 `switch-failure.json` 和命令结果，恢复成功仍会报告切换失败。
 - `autoscaler` 必须有且仅有一个就绪且非终止中的控制器 Pod，实际镜像、ConfigMap 和控制器加载的配置摘要必须与部署身份一致，健康检查须通过。部署使用本次准备的身份，独立核验只读现有记录与现场，缺少 `autoscaler` 身份即失败。普通 `status` 仍可诊断不完整的现场。
-- 锁前只允许初始化存放 Lease 的控制命名空间。业务命名空间缺失时须在持锁复核后创建。验收中的竞争命令须返回运行失败，且其证据目录含 `lease-busy.json` 的 `reason=lease_busy`，其他失败不能证明互斥生效。
+- 锁前只允许初始化存放 Lease 的控制命名空间。业务命名空间缺失时须在持锁复核后创建。验收中的竞争命令须返回运行失败，且其证据目录含 `lease-busy.json` 的 `reason=lease_busy`，其他失败不能证明互斥生效。伸缩被拒、控制器依赖缺失和失锁分别在 `rejection.json` 记录 `scale_rejected`、`controller_unavailable` 和 `lease_lost`。
 
 ## 源码与资产
 
 [命令组](../../../src/cli/commands/deploy/) 按以下职责组织。
 
 - [context.py](../../../src/cli/commands/deploy/context.py) 管理会话、商城目录缓存、证据和操作锁。[operations.py](../../../src/cli/commands/deploy/operations.py) 为镜像、商城探针和部署服务装配配置、客户端及受限回调。
-- `deploy.py` 编排部署与模式切换，`status.py` 生成状态与预算报告，`selfcheck.py` 选择验收步骤。
-- [workloads.py](../../../src/cli/commands/deploy/workloads.py) 提供 `scale`、`stop` 和 `restore` 三个独立入口。各入口在命令内获取操作锁，验收流程持锁期间直接复用伸缩和恢复操作。
+- `deploy.py` 编排部署与模式切换，`status.py` 组织查询、只读核验和预算报告。
+- [workloads.py](../../../src/cli/commands/deploy/workloads.py) 提供 `scale`、`stop` 和 `restore` 三个独立入口。每次调用在命令内获取并释放操作锁。
 
 | [服务模块](../../../src/cli/services/) | 责任 |
 | --- | --- |
@@ -89,12 +86,8 @@ python -B -m cli status --check --checks autoscaler
 | `manifests.py` | 渲染并校验 Catalog，派生固定基线、卷映射、HPA 与 `autoscaler` 对象及部署身份 |
 | [rollout/](../../../src/cli/services/rollout/) | `planning.py` 制定计划，`execution.py` 执行和交接控制权，`lab.py` 准备实验台，`baseline.py` 核对基线，`verification.py` 完成最终核验，`modes/` 保留模式驱动 |
 | `shared/resources.py` | 根据集群资源识别业务服务、判断 Pod 是否就绪以及当前由谁控制副本数 |
-| `state.py`、`workloads.py` | 读取状态与预算，执行手动伸缩、停机和数据恢复 |
-| `probes.py`、`acceptance.py` | 执行购物、指定次数的接流探针，核对 HPA 负载和回落、控制权、持久性及重启后的恢复。命令保留子进程和 Lease 生命周期 |
-
-预算报告和预算探针都通过会话的 `Cluster.read_resources` 获取快照。共享状态验收中的接流探针使用 `lib.metrics` 解析逐 Pod 计数，比较 Service 请求前后 `GET /catalog/products` 和 `GET /carts/{customerId}/items` 各自的增量，并保留原始指标文本。
-
-探针按 `lib.metrics.request_route` 返回的路由和 `method` 精确匹配。仅当旧 Catalog 样本只用 `path` 表示路由且缺少 `method` 时，探针按 GET 处理。新 Pod 已暴露请求计数器但尚无目标路由时，接流前的基线为零。缺少整个请求计数器时验收报错。
+| `state.py`、`workloads.py` | 前者读取现场、核算预算并判定就绪，后者执行手动伸缩、停机和数据恢复 |
+| `probes.py` | 通过商城接口与后端存储完成部署冒烟、建表与恢复核对 |
 
 部署资产位于 `course/deploy/`。从 [index.json](../../../deploy/index.json) 读取指针，`local.json` 管理本机证据路径。商城的 namespace、配额、业务与后端集合、PVC、镜像和基础副本由 `retail/overlays/local` 渲染结果派生。`control/targets.json` 仅登记伸缩目标，`lab/` 提供控制命名空间、预算、Lease 与 Metrics Server 参数。文件布局和调参方法沿页首的部署配置总纲查询。
 

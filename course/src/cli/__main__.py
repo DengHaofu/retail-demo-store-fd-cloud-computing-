@@ -12,6 +12,13 @@ from cli.commands.observe import sampler
 from cli.commands.query import handlers as query
 
 
+def _removed_status_option(value: str) -> None:
+    raise argparse.ArgumentTypeError(
+        "只读就绪核验请用 python -m cli check，平台验收请用 python -m integration.runner --cases，"
+        "详见 course/integration/README.md"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """按 README 第 3 节命令表构造子命令与参数。"""
     parser = argparse.ArgumentParser(
@@ -40,16 +47,18 @@ def build_parser() -> argparse.ArgumentParser:
     stop_parser = commands.add_parser("stop", help="停止控制方并把业务副本缩到 0")
     stop_parser.set_defaults(handler=lambda args: output.success("stop", workloads.stop()))
 
-    status_parser = commands.add_parser("status", help="查看当前模式、副本与指标")
-    status_parser.add_argument("--check", action="store_true",
-                               help="运行破坏性平台验收（会切换模式、压测、重启节点并清空数据）")
-    status_parser.add_argument("--checks", help="逗号分隔，缺省八项平台验收。autoscaler 和 restart-desktop 分别单独执行")
-    status_parser.set_defaults(
-        handler=lambda args: output.success(
-            "status",
-            status.run(check=args.check, checks=args.checks.split(",") if args.checks else None),
-        )
+    status_parser = commands.add_parser(
+        "status", help="只读查看当前模式、副本与指标", allow_abbrev=False,
+        description="只读查看运行快照。查询成功时返回 0，核验就绪状态请用 python -m cli check。",
     )
+    # 两种旧用法都在解析时失败，避免旧脚本把一次成功查询当成验收通过。
+    status_parser.add_argument("--check", "--checks", nargs="?", const="",
+                               type=_removed_status_option, help=argparse.SUPPRESS)
+    status_parser.set_defaults(handler=lambda args: output.success("status", status.status()))
+
+    check_parser = commands.add_parser("check", help="只读核验当前环境是否就绪",
+                                       description="只读核验当前环境是否就绪，未就绪时返回退出码 1")
+    check_parser.set_defaults(handler=lambda args: output.success("check", status.check()))
 
     restore_parser = commands.add_parser("restore", help="清空业务数据并回到 fixed")
     restore_parser.set_defaults(handler=lambda args: output.success("restore", workloads.restore()))

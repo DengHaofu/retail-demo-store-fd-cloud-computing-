@@ -13,7 +13,8 @@
 | [代码空间](../src/README.md) | 包间依赖、跨包约束、离线测试与模块导航 | 开发前了解共同约定 |
 | [lib 公共库](modules/lib.md) | 集群与指标访问、存储、配置接口 | 复用公共能力 |
 | [CLI 入口](modules/cli.md) | 命令分发、共享服务、输出契约与退出码 | 接入或调用 CLI |
-| [部署与模式切换](modules/cli/deploy.md) | 部署、自检、恢复、停止与单服务副本 | 操作或核对平台 |
+| [部署与模式切换](modules/cli/deploy.md) | 部署、只读核验、恢复、停止与单服务副本 | 操作或核对平台 |
+| [平台集成测试](../integration/README.md) | 隔离环境、场景选择、影响范围与证据 | 执行或核对真实平台验收 |
 | [查询与事件](modules/cli/query.md) | 服务、Pod、实时与归档事件 | 读取运行状态 |
 | [观测](modules/cli/observe.md) | 采样和事件归一、记录收尾 | 采集集群侧记录 |
 | [压测](modules/cli/load.md) | 计划、执行器与负载结果核验 | 发压或检查窗口 |
@@ -41,6 +42,7 @@ course/
 │  ├─ log/             开发记录（README.md 为规则与模板）
 │  └─ experiments/     实验记录（README.md 为规则与模板）
 ├─ src/                本期实验平台代码空间（见 src/README.md）
+├─ integration/       T01 平台集成测试及其离线测试（见 integration/README.md）
 ├─ deploy/index.json   部署总入口（只放指针）
 ├─ deploy/local.json   本机工具配置（证据目录）
 ├─ deploy/README.md    分层原则、调参导航与校验入口

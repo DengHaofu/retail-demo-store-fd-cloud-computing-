@@ -104,8 +104,7 @@ def apply_deployment(plan: DeploymentPlan, *, ops: Rollout) -> DeploymentResult:
     if plan.action == Action.INSTALL:
         control.check_lease()
         ops.ensure_namespace(control.namespace)
-    if not plan.exercise_switch:
-        setup_lab(control)
+    setup_lab(control)
     if plan.action == Action.REUSE:
         moderegistry()[spec.mode].check(control)
     elif plan.action == Action.INSTALL or (plan.action == Action.RECONCILE and spec.mode == "fixed"):

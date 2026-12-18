@@ -23,7 +23,7 @@ class ImageStoreTests(unittest.TestCase):
             env = factory.return_value
             env.docker_run.return_value = '[["Backing Filesystem","extfs"]]'
             operation = MagicMock()
-            for command in ('deploy', 'status-check', 'scale', 'restore'):
+            for command in ('deploy', 'scale', 'restore'):
                 with self.subTest(command=command), self.assertRaisesRegex(DeploymentError, 'containerd'):
                     command_run(command, operation)
             operation.assert_not_called()
@@ -33,12 +33,22 @@ class ImageStoreTests(unittest.TestCase):
 
     def test_diagnostics_and_stop_do_not_require_containerd(self):
         with patch('cli.commands.deploy.context.DeployContext') as factory:
-            for command in ('status', 'stop'):
+            for command in ('status', 'check', 'stop'):
                 self.assertTrue(command_run(command, lambda env: True))
             factory.return_value.docker_run.assert_not_called()
 
 
 class DeploymentCommandTests(unittest.TestCase):
+    def test_over_budget_deployment_fails_before_shopping(self):
+        env = MagicMock()
+        report = {"passed": False, "reason": "Shared cpu budget cannot fit"}
+        with (patch.object(deploy, "_apply", return_value=(MagicMock(), {})),
+              patch.object(deploy.status, "budget_snapshot", return_value=report),
+              patch.object(deploy.probes, "smoke") as smoke,
+              self.assertRaisesRegex(DeploymentError, report["reason"])):
+            deploy._run(env, mode="fixed", smoke=True)
+        smoke.assert_not_called()
+
     def test_status_uses_recorded_identity_even_after_checkout_change(self):
         identity = dict(mode='hpa', version='v1', digest='store', paramsSha256='p', manifestSha256='m')
         with patch('cli.commands.deploy.context.DeployContext') as factory:

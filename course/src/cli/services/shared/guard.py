@@ -24,7 +24,7 @@ class LeaseBusy(ServiceError):
 
 
 class LeaseLost(ServiceError):
-    """续租时发现 Lease 已不存在或持有者已变更。"""
+    """租约已失效、不可续租或持有者已变更。"""
 
 
 def _owned_namespace(cluster: Cluster, name: str) -> bool:
@@ -169,8 +169,8 @@ class OperationLock:
         """检查当前操作是否仍持有有效租约。检查失败时调用方必须停止写入。"""
         if not self._held:
             raise ServiceError("Cluster Lease is not held")
-        require(not self._error and time.monotonic() - self._last_success < self.lease_seconds,
-                f"Cluster Lease lost; stopping writes: {self._error}")
+        if self._error or time.monotonic() - self._last_success >= self.lease_seconds:
+            raise LeaseLost(f"Cluster Lease lost; stopping writes: {self._error or 'expired'}")
 
     def release(self) -> None:
         if not self._held:

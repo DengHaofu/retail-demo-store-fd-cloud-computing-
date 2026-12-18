@@ -1,4 +1,4 @@
-"""手动伸缩、停机与数据恢复。独立命令持锁执行，验收复用已持锁的操作。"""
+"""手动伸缩、停机与数据恢复。各命令在自己的操作锁内执行。"""
 from __future__ import annotations
 
 from collections.abc import Callable

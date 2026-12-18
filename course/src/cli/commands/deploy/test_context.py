@@ -6,14 +6,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cli.services import OWNER, images, probes, state
+from cli.services import OWNER, ControllerUnavailable, ScaleRejected, images, probes, state
 from cli.services.rollout import execution
+from cli.services.shared import guard
 from cli.services.shared.settings import ProjectSettings
 from cli.services.test_manifest import catalog_items, workload
 from lib.config import ConfigError
 from lib.kubernetes import Cluster
 
-from . import DeployContext, DeploymentError, deploy, status, workloads
+from . import DeployContext, DeploymentError, command_run, deploy, status, workloads
 
 
 class DeployContextTest(unittest.TestCase):
@@ -55,15 +56,13 @@ class DeployContextTest(unittest.TestCase):
     def test_invalid_render_is_reported_with_evidence(self):
         self.run_tool.return_value = Mock(returncode=0, stderr="", stdout='{"kind":"List","items":[]}')
         with self.assertRaisesRegex(DeploymentError, "empty manifest") as caught:
-            status.run()
+            status.status()
         result = self.root / caught.exception.evidence / "result.json"
         failure = json.loads(result.read_text(encoding="utf-8"))
         self.assertFalse(failure["passed"])
         self.assertEqual(failure["error"], str(caught.exception))
 
     def test_lease_conflict_has_machine_readable_evidence_without_changing_error(self):
-        from cli.services.shared import guard
-
         self.run_tool.return_value = Mock(returncode=0, stderr="", stdout=json.dumps({
             "kind": "List", "items": catalog_items()}))
         with (patch("cli.services.shared.guard.OperationLock.acquire", side_effect=guard.LeaseBusy("occupied")),
@@ -90,23 +89,58 @@ class DeployContextTest(unittest.TestCase):
         self.assertEqual(state["phase"], "switching")
 
     def test_missing_controller_rejection_does_not_mutate_session_or_cluster(self):
-        from cli.services import ControllerUnavailable, rollout
+        from cli.services import rollout
 
-        env = DeployContext("status")
+        self.settings.control_plane["controller"] = {}
+        env = DeployContext("deploy")
         cluster = env.session.cluster = Mock(spec=Cluster)
         cluster.render_kustomize.return_value = catalog_items()
         before = copy.deepcopy(env.settings.control_plane)
         with (patch.object(rollout, "read_current", return_value=rollout.Current("hpa", {})),
-              patch("cli.services.images.prepare.locked_images") as locked,
+              patch("cli.services.images.prepare._prepare_retail") as prepare,
               patch.object(rollout, "apply_deployment") as apply,
               self.assertRaises(ControllerUnavailable)):
-            deploy.switch(env, "autoscaler", controller_available=False)
+            deploy._apply(env, "autoscaler")
         self.assertEqual(env.settings.control_plane, before)
-        locked.assert_not_called()
+        prepare.assert_not_called()
         apply.assert_not_called()
         cluster.apply.assert_not_called()
         cluster.scale.assert_not_called()
         self.run_tool.assert_not_called()
+
+    def test_rejections_keep_the_original_error_and_exclude_unrelated_failures(self):
+        for command, error, reason in (
+            ("deploy", guard.LeaseLost("expired"), "lease_lost"),
+            ("deploy", ControllerUnavailable("missing"), "controller_unavailable"),
+            ("scale", ScaleRejected("conflict"), "scale_rejected"),
+            ("scale", DeploymentError("conflict"), None),
+        ):
+            with (self.subTest(command=command, reason=reason),
+                  patch.object(images, "check_image_store"),
+                  self.assertRaises(type(error)) as caught):
+                command_run(command, Mock(side_effect=error))
+            self.assertIs(caught.exception, error)
+            path = self.root / caught.exception.evidence / "rejection.json"
+            if reason:
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"reason": reason})
+            else:
+                self.assertFalse(path.exists())
+
+    def test_lease_loss_takes_priority_over_expected_rejection_but_keeps_the_first_error(self):
+        self.run_tool.return_value = Mock(returncode=0, stderr="", stdout=json.dumps({
+            "kind": "List", "items": catalog_items()}))
+        first = ScaleRejected("already under HPA")
+        with (patch.object(images, "check_image_store"),
+              patch.object(guard, "OperationLock") as lock,
+              patch.object(workloads, "scale_service", side_effect=first),
+              self.assertRaises(ScaleRejected) as caught):
+            lock.return_value.check.side_effect = guard.LeaseLost("expired during cleanup")
+            workloads.scale(service="catalog", replicas=1)
+        self.assertIs(caught.exception, first)
+        lock.return_value.release.assert_called_once()
+        folder = self.root / first.evidence
+        self.assertEqual(json.loads((folder / "rejection.json").read_text())["reason"], "lease_lost")
+        self.assertEqual(json.loads((folder / "result.json").read_text())["error"], str(first))
 
     def test_install_switch_and_reuse_through_one_session(self):
         """在模拟集群上运行部署计划和模式驱动，验证同一会话内的安装、切换和复用。"""
@@ -169,7 +203,7 @@ class DeployContextTest(unittest.TestCase):
               patch.object(images, "verify_running_images"), patch.object(probes, "ensure_dynamodb_table"),
               patch.object(execution, "setup_lab"), patch.object(execution, "set_reservation"),
               patch.object(state, "diagnostic_snapshot", side_effect=lambda *_: {"recordedState": env.state()}),
-              patch.object(status, "budget_snapshot", return_value={})):
+              patch.object(status, "budget_snapshot", return_value={"passed": True})):
             fixed = deploy._run(env, mode="fixed", smoke=False)
             self.assertEqual(fixed["verification"]["mode"], "fixed")
             cluster.scale.assert_not_called()

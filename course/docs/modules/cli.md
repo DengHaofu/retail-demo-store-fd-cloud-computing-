@@ -6,7 +6,7 @@
 
 | 命令组 | 适用场景 |
 | --- | --- |
-| [部署与模式切换](cli/deploy.md) | 安装、切换模式、查看平台状态、验收、恢复或手动调整副本 |
+| [部署与模式切换](cli/deploy.md) | 安装、切换模式、查看平台状态、核验就绪情况、恢复或手动调整副本 |
 | [查询与事件](cli/query.md) | 只读查询服务、Pod 和事件流 |
 | [观测](cli/observe.md) | 采样服务与预算，归一事件并写入记录 |
 | [压测](cli/load.md) | 按计划发压，写入负载窗口及核验结果 |
@@ -40,17 +40,17 @@ flowchart TB
 | `runtime.py` | 通过 `Session` 统一组装公共依赖，每次命令复用一份 `ProjectSettings` 和一个 `Cluster` |
 | [images](../../src/cli/services/images/) | `prepare_images` 先检查模式和依赖，再准备商城与所需的控制器镜像。包内封装 Docker、kind 导入及运行镜像核验 |
 | [manifests](../../src/cli/services/manifests.py) | `load_catalog` 校验商城目录，`render_manifest` 派生固定基线、目标对象和部署身份，不写集群 |
-| [state](../../src/cli/services/state.py) | `diagnostic_snapshot` 汇合现场与操作记录，`deployment_identity` 选择对应模式的身份字段，`read_budget` 核对资源预算 |
+| [state](../../src/cli/services/state.py) | `diagnostic_snapshot` 汇合现场与操作记录，`deployment_identity` 选择对应模式的身份字段，`read_budget` 计算资源预算，`check_status` 根据当前事实判断是否就绪 |
 | [rollout](../../src/cli/services/rollout/) | `plan_deployment` 决定安装、重建、切换或复用，`apply_deployment` 复核计划并执行，部署完成与独立验收共用 `verify_deployment` |
 | [workloads](../../src/cli/services/workloads.py) | `scale_service` 保留伸缩触发证据，`stop_workloads` 保留数据及未完成恢复的保护状态，`reset_business_data` 校验卷并清理业务数据 |
-| [acceptance](../../src/cli/services/acceptance.py) | 核对控制权、HPA 扩缩、B2、持久性和重启恢复。命令选择检查、管理进程并写证据 |
+| [probes](../../src/cli/services/probes.py) | 部署购物冒烟、DynamoDB 建表与业务恢复所需的读写及核对 |
 | [views](../../src/cli/services/views.py) | `query_services`、`query_pods`、`query_events` 查询实时视图，只从显式指定的目录补充记录 |
 | [sampling](../../src/cli/services/sampling.py) | `start_sampling` 建立事件基线，`Sampler.sample` 维护单次运行内的指标差分、Pod UID 和事件去重 |
 | [load](../../src/cli/services/load.py) | `prepare_load` 校验计划并定位执行器，`LoadRun.run_next` 执行单窗，`LoadRun.summarize` 只读核验负载记录 |
 | [records](../../src/cli/services/records.py) | `summarize` 汇总一次运行的记录并写入摘要，不检索其他运行 |
 
 - `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。
-- 部署命令组由 [DeployContext](../../src/cli/commands/deploy/context.py) 持有本次命令的 `Session`，命令直接从 `settings` 读取配置，从 `catalog()` 获取缓存的商城目录。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。普通 `status` 也保留诊断证据，只有变更操作才需要获取锁。
+- 部署命令组由 [DeployContext](../../src/cli/commands/deploy/context.py) 持有本次命令的 `Session`，命令直接从 `settings` 读取配置，从 `catalog()` 获取缓存的商城目录。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。`status` 和 `check` 都保留本地证据。只有变更操作需要获取锁。
 
 ## 输出与退出码
 

@@ -32,17 +32,12 @@ class DeploymentPlan:
     spec: DeploymentSpec
     current: Current
     action: Action
-    exercise_switch: bool = False
 
 
-def plan_deployment(spec: DeploymentSpec, current: Current, *,
-                    exercise_switch: bool = False) -> DeploymentPlan:
-    """只读决策。拒绝冲突或未恢复状态，专项验收总是实际演练切换。"""
+def plan_deployment(spec: DeploymentSpec, current: Current) -> DeploymentPlan:
+    """拒绝冲突或未恢复状态，按现场模式与部署身份选择操作。"""
     current.validate()
-    if exercise_switch:
-        require(current.mode != "missing", "Acceptance requires an installed platform")
-        action = Action.SWITCH
-    elif current.mode == "missing":
+    if current.mode == "missing":
         action = Action.INSTALL
     elif current.mode != spec.mode:
         action = Action.SWITCH
@@ -51,4 +46,4 @@ def plan_deployment(spec: DeploymentSpec, current: Current, *,
         action = Action.RECONCILE
     else:
         action = Action.REUSE
-    return DeploymentPlan(spec, current, action, exercise_switch)
+    return DeploymentPlan(spec, current, action)

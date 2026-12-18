@@ -38,6 +38,10 @@ flowchart LR
 7. 外部工具通过 CLI 获取集群状态、服务与 Pod 视图、事件和窗口指标，不直接调用 kubectl 或集群 API 取数。
 8. `test_<模块>.py` 与被测模块同包，例如 `cli/services/test_manifest.py`。统一用 `unittest discover`，不另设 `tests/` 或模块清单。测试只做离线断言，不访问集群、不写证据目录。
 
+### 平台集成测试
+
+[独立集成测试](../integration/README.md)位于 `course/integration/`。四个业务包均不导入它。平台部署、切换、伸缩和恢复由真实 CLI 子进程执行。T01 的 `platform.py` 和 `probes.py` 可用 `cli.services` 与 `lib` 装配会话、锁及探针，做独立基线核验、故障注入和 CLI 无法提供的验证。不得导入 `cli.commands`。此例外仅限 T01 内部夹具，外部工具与 `experiments` 仍遵循上面的访问约束。
+
 ## 2. libs
 
 [公共库](../docs/modules/lib.md)维护集群传输、指标、配置与持久化接口。
@@ -66,10 +70,22 @@ flowchart LR
 
 ### B. 起步命令
 
-在 `course/src` 下查看命令帮助或运行全量离线测试，均无需集群。
+在 `course/src` 下查看命令帮助或运行四个包的离线测试，均无需集群。
 
 ```powershell
 python -B -m cli --help
 python -B -m experiments --help
 python -B -m unittest discover -s . -p "test_*.py" -v
+```
+
+在 `course/` 下另跑集成执行器及场景的离线测试。使用模拟对象，不会启动真实场景。
+
+```powershell
+$previousPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = (Resolve-Path -LiteralPath ./src).Path
+    python -B -m unittest discover -s integration -t . -p "test_*.py" -v
+} finally {
+    $env:PYTHONPATH = $previousPath
+}
 ```

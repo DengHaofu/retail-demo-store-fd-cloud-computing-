@@ -13,10 +13,10 @@ def probe_tools(env: DeployContext) -> probes.ProbeTools:
     )
 
 
-def image_tools(env: DeployContext, *, controller_available: bool = True) -> images.ImageTools:
+def image_tools(env: DeployContext) -> images.ImageTools:
     return images.image_tools(
         env.settings, env.catalog().container_images, docker_run=env.docker_run, run_logged=env.run_logged,
-        log=env.log, save=env.save, check_lease=env.check_lease, controller_available=controller_available,
+        log=env.log, save=env.save, check_lease=env.check_lease,
     )
 
 
