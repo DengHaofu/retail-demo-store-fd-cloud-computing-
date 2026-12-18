@@ -16,14 +16,14 @@
 
 ## 边界
 
-- `control-plane.json` 与 `metrics.json` 的键在 `cli` 启动时校验，缺键即失败；`cli` 只读本目录，不写。
-- `controlRequests` 是**一个数三处用**：`retail-control` 的控制配额、占位 Deployment 的 requests/limits、T03 控制器必须复用的 requests。改动需三处一致，`cli deploy autoscaler` 会断言相等。
+- `cli` 只读本目录。普通会话检查控制命名空间、控制器名称和采样周期等必要键，部署命令组还会检查完整配置的必填键。
+- `controlRequests` 同时决定控制配额、占位 Deployment 的资源请求以及 T03 控制器必须匹配的请求。占位容器另设内存上限，未设 CPU 上限。
 - `controlQuotaName` 是控制配额的唯一名字来源，代码不再硬编码 `control-budget`。
 - `controller` 登记部署模板、镜像锁与停止契约。副本和策略参数见 [params.json](../control/autoscaler/params.json)。B2 先等占位 Pod 退出、配额用量归零，再启动控制器。切出时先确认控制器退出，再恢复占位。切换失败的恢复规则见 [B2 交接契约](../retail/README.md#b2-交接契约)。
-- `metrics` 记录版本与来源：`version`、`manifestUrl` 供追溯，实际校验只看 `manifestSha256`；改动清单必须同步摘要，否则 `cli` 启动即失败。
+- `metrics.json` 的 `version`、`manifestUrl` 供追溯。部署进入实验台准备阶段时，`prepare_metrics` 计算清单文件的 SHA256，与 `manifestSha256` 不一致就中止。更新上游清单时须同步摘要。
 - `metrics-server.yaml` 保留官方原件，不写成 Kustomize 覆盖：安装时由 `cli` 在内存中改写控制平面节点选择、镜像本地引用与采集参数后再 apply，节点名来自 `cluster.json`，静态 patch 表达不了。
 - 本目录的清单路径与 `clusterConfig`/`overlay`/`control.params` 一样写 `course/deploy/` 相对路径；`cluster.json` 内部的路径是 course 根相对，属于集群 skill 的约定。
 
 ## 验证
 
-在 `course/src` 运行 `python -B -m cli status`；它会加载本目录参数并核对预算。改动清单或摘要后，`python -B -m cli deploy fixed` 首次安装/恢复阶段会重新校验 `metrics.manifestSha256`。
+在 `course/src` 运行 `python -B -m cli status` 查看快照与预算，运行 `python -B -m cli check` 核验当前环境。两者都不会重算本地 Metrics Server 清单摘要。要离线核对摘要，从仓库根目录运行 `Get-FileHash -Algorithm SHA256 course/deploy/lab/metrics-server.yaml`，与 `metrics.json` 的 `manifestSha256` 比对。

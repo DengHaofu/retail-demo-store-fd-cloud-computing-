@@ -19,7 +19,7 @@ experiments/
 
 ## 执行矩阵
 
-`run` 使用调用方提供的矩阵。结构见 [matrix.py](../../src/experiments/matrix.py)。`experimentId` 标识本次实验，`runs` 列出各组的标签、模式、计划和摘要，`conditions` 声明预期条件。
+`run` 使用调用方提供的矩阵。结构见 [matrix.py](../../src/experiments/matrix.py)。`experimentId` 标识本次实验，`conditions` 声明预期条件。每个 `runs` 条目需提供唯一的 `label`、`mode`、`plan`、`paramsSha256` 和 `manifestSha256`。模式填写 `fixed`、`hpa` 或 `autoscaler`。当前部署输出不含 `loadLocation`，请在 `conditions` 中提供该字段，缺少它会导致成功运行无法生成有效清单。
 
 ```text
 python -B -m experiments run --matrix <矩阵文件> --output-dir <新归档目录>
@@ -29,7 +29,7 @@ python -B -m experiments run --matrix <矩阵文件> --output-dir <新归档目�
 2. 先启动 `cli observe`。同一轮须有两个目标服务、带 UID 的 Pod 和预算行。首轮缺少差分，允许无效。
 3. 启动 `cli load run`，与观测共用 `recordsDir`。压测期间持续监测观测进程，观测自行退出会令本次尝试失败。
 4. 等待尾窗落盘并主动回收观测进程。失败或取消也会回收进程，保留已有记录。
-5. `--retries` 控制重试次数。每次尝试使用独立目录，正式汇总只选择成功的尝试。失败组在 `runs.json` 中保留尝试、错误和证据路径，跳过成功清单。
+5. `--retries` 控制重试次数。建议省略 `recordsDir`，让每次尝试自动使用独立的 `attempt-N/records/`。若指定固定目录，重试时已有记录会触发 `records_in_use`。每组选择首次成功的尝试，失败组在 `runs.json` 中保留尝试及错误，不生成成功清单。
 
 ## 采集校验
 
@@ -38,14 +38,19 @@ python -B -m experiments run --matrix <矩阵文件> --output-dir <新归档目�
 
 ## 实验身份与归档
 
-`manifest.json` 记录实验编号、模式、部署身份、负载、预算、压测位置与文件清单。跨组检查区分以下字段。
+`manifest.json` 记录实验编号、模式、部署身份、负载、预算、压测位置与文件清单。[清单实现](../../src/experiments/manifest.py)在各组都成功后，先校验跨组条件，再核对部分矩阵声明。
 
-| 组别 | 字段 | 核对方法 |
+| 字段 | 清单中的值来自哪里 | 自动核对范围 |
 | --- | --- | --- |
-| 对照条件 | `version`、`imageDigest`、`loadParams`、`nodeBudget`、`loadLocation` | 三组须一致。版本和镜像取自真实部署，负载取实际计划和窗口数 |
-| 策略 | `mode`、`paramsSha256`、`manifestSha256` | 按设计允许不同。摘要取自部署输出，清单摘要已含探针、preStop 和宽限期 |
+| `version`、`imageDigest` | 部署结果中的 `version` 和 `digest` | 跨组比较，并核对矩阵中非空的同名声明 |
+| `loadParams` | 计划路径、计划窗口数、落盘与有效窗口数、提前停止和一致性标记 | 跨组比较这些值，未比较计划文件内容 |
+| `nodeBudget` | 部署预算及完整 `snapshot`。缺少部署预算时回退到矩阵声明，标记 `source=matrix-declared` | 比较双方都有的节点数、可分配 CPU 和内存、业务配额和控制预留。跳过缺失键，不比较实时用量 |
+| `loadLocation` | 优先取部署结果，缺失时取 `conditions.loadLocation` | 跨组比较并核对非空声明。回退时两者来自同一声明，无法证明实际发压位置一致 |
+| `mode`、`paramsSha256`、`manifestSha256` | 模式取自该组矩阵，两个摘要取自部署结果 | 允许跨组不同。矩阵中的两个摘要必填，但未逐一与部署摘要比对 |
 
-`nodeBudget` 比较节点数、可分配 CPU 和内存、`businessQuota`、`controlReserved`。完整快照保留在 `snapshot`，采样时间、Pod UID 和实时用量不参与条件比较。矩阵声明与实测不符时报 `condition_drift`，指出组别和字段。
+跨组条件不一致时，`run` 报 `condition mismatch` 并返回 `2`。通过跨组检查后，只有 `version`、`imageDigest`、`loadLocation` 与非空声明不符时才报 `condition_drift` 并返回 `1`。这两类失败都发生在写出 `runs.json` 和各组 `manifest.json` 之前。
+
+**正式对照还要核对原始记录。** 用冻结的计划文件和 `load-summary.json` 核对阶段、速率、请求组合及超时，从 `load.jsonl` 或 `load-summary.json` 核对 `location.executor` 和 `location.namespace`。按组核对部署摘要和实际预算，确认生命周期配置一致。仅凭清单校验通过，无法确认这些条件全部相同。
 
 正式归档的 `meta.md`、结论和图放入 `course/docs/experiments/<id>/`。原始数据留在本地，目录布局见[代码空间第 6 节](../../src/README.md#6-跨包约定记录与产物)。
 

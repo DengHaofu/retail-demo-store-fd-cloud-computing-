@@ -60,7 +60,7 @@ flowchart TB
 | --- | --- | --- |
 | `0` | 成功 | 读取 `schemaVersion`、`command`、`ok=true` 和命令结果 |
 | `1` | 运行失败 | 读取 `ok=false` 及 `error.code`、`error.stage`、`error.message`，有证据时读取 `error.evidence` |
-| `2` | 参数或用法错误 | 参数解析可能只输出用法提示。骨架命令也可用 `not_implemented` 表明尚未实现 |
+| `2` | 参数或用法错误 | 参数解析失败时可能只有用法提示。命令自行校验参数时也可能返回错误 JSON |
 
 `command` 保存实际命令路径，例如 `query services`。调用方原样记录返回的组件版本与证据路径，不解析日志或猜测文件位置。
 

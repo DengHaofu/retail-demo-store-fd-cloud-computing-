@@ -1,6 +1,6 @@
 # 组员协作规范
 
-更新日期：2026-12-05 · 适用：四人小组在 `retail-demo-store` 上的课程项目实施期
+2026-12-18 更新，适用于四人小组在 `retail-demo-store` 上的课程项目实施期。
 分工与任务口径见 [TEAM.md](TEAM.md)；环境搭建见 [skills/kind-cluster/SKILL.md](../skills/kind-cluster/SKILL.md)。
 
 ## 1. 目录所有权
@@ -27,8 +27,10 @@
 | `course/src/autoscaler/`（core / ports / controller / adapters / api） | C：集群内控制器 | 经 `cli deploy autoscaler` 部署，只改目标副本数；`core`、`ports` 零依赖 |
 | `course/src/experiments/`（batch / manifest / continuity / analysis） | D：编排与统一执行 | 只经 subprocess 调 CLI，不 import `cli` / `autoscaler`，不直连集群或改副本 |
 | `course/src/lib/kubernetes/` | A：共用集群访问 | 不包含容量决策与模式切换流程 |
-| `course/src/cli/services/{shared/settings,shared/resources,runtime,manifests,state}.py` | A：平台共享服务 | 不依赖命令流程，不管理锁或证据目录 |
-| `course/src/cli/services/{shared/events,records}.py` | B：事件规则与记录服务 | 只做转换与汇总；不访问集群、不主动写记录文件（summarize 除外） |
+| `course/src/cli/services/{runtime,shared/settings,shared/resources,shared/guard}.py` | A 维护公共会话、配置、资源判断和操作保护 | `shared/guard.py` 提供 Lease 和状态读写，部署命令控制持锁范围与证据目录 |
+| `course/src/cli/services/images/`、`rollout/` 及同级 `manifests.py`、`state.py`、`probes.py`、`workloads.py` | A 维护镜像、部署、核验、探针和工作负载操作 | 通过部署命令使用，T01 集成夹具的访问范围见[代码空间](../src/README.md#平台集成测试) |
+| `course/src/cli/services/{views,sampling,load}.py` | B 维护查询视图、采样和压测 | 命令层管理前台进程、信号和记录写入，服务层负责取数、执行和核验 |
+| `course/src/cli/services/{shared/events,records}.py` | B 维护事件转换与记录汇总 | 不访问集群，只有 `summarize` 写入目录摘要 |
 | `course/src/lib/config/` | A：配置、契约校验与哈希 | 不含业务规则与实验参数 |
 | `course/src/lib/{metrics,storage}/` | B：指标访问与数据读写 | 不反向依赖控制器或脚本 |
 | `course/deploy/`（部署指针、商城 Kustomize 覆盖、锁文件、实验台组件与模式参数） | A | T03 只改伸缩相关字段 |
@@ -97,7 +99,8 @@
 
 - 模块内部变更由对应代码负责人同步 `course/docs/modules/` 下的模块页。CLI 命令组各自维护 `modules/cli/` 下的页面。只有跨包约定、测试入口或导航变化时才改 `course/src/README.md`。
 - 需求或约束变化：先判断是否触及 TEAM 的共同前提或实验场景；触及则先改 `TEAM.md` 中的对应条目，再落到 `tasks/T0x`；只影响单个任务交付细节的，直接改对应 `T0x`。
-- 平台状态（通过/未验证）只在 `TEAM.md` 的"平台当前状态"用三行维护，不逐条抄实验日志。
+- README、模块说明和任务需求优先引用对应的维护文档或配置，避免直接引用单次开发日志或实验记录。记录模板与归档规则见第 4 节。
+- 平台状态（通过/未验证）只在 [TEAM.md 的平台当前状态](TEAM.md#平台当前状态)用三行维护，不逐条抄实验日志。
 - 命令与路径变更（目录移动、配置字段改名）由改动者负责同步该 skill 的 `SKILL.md` 与相关需求文档，否则视为未完成。
 - skill 内部引用保持单向：`SKILL.md` → 其 `references/`，`references/` 只回指该 `SKILL.md`；skill 之间不互链。
 
