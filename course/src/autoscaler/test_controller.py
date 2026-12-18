@@ -6,8 +6,10 @@ import threading
 import unittest
 
 from autoscaler import api
-from autoscaler.adapters import StdoutRecorder, build_replica_executor
+from autoscaler.adapters import KubeView, ScaleExecutor, StdoutRecorder
 from autoscaler.controller import CapacityController
+from autoscaler.core import parse_policy
+from autoscaler.ports import Observation
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 POLICY = {
@@ -28,7 +30,7 @@ class FakeMetrics:
     def __init__(self, qps=(120, 10), fail=False):
         self.qps, self.fail = qps, fail
 
-    def read(self, services, *, at):
+    def read(self, targets, *, at):
         if self.fail:
             raise RuntimeError("metrics boom")
         return {"catalog": {"qps": sig(self.qps[0]), "cpu": sig(10)},
@@ -44,10 +46,13 @@ class FakeResources:
             raise RuntimeError("api down")
         pod = {"desired": 1, "created": 1, "scheduled": 1, "ready": 1, "terminating": 0,
                "podCpuMilli": 256, "podMemoryMi": 256}
-        return {"observedAt": NOW.isoformat(), "services": {"catalog": dict(pod), "carts": dict(pod)},
-                "nodes": [{"name": "w1", "freeCpuMilli": 2000, "freeMemoryMi": 4000,
-                           "targetCpuMilli": 512, "targetMemoryMi": 512}],
-                "quota": None, "pending": []}
+        resources = {
+            "observedAt": NOW.isoformat(), "services": {"catalog": dict(pod), "carts": dict(pod)},
+            "nodes": [{"name": "w1", "freeCpuMilli": 2000, "freeMemoryMi": 4000,
+                       "targetCpuMilli": 512, "targetMemoryMi": 512}],
+            "quota": None, "pending": [],
+        }
+        return Observation(resources, {"catalog": (), "carts": ()})
 
 
 class FakeExecutor:
@@ -72,7 +77,8 @@ class ListRecorder:
 def build(metrics=None, resources=None, executor=None, recorder=None, **config):
     return CapacityController(metrics=metrics or FakeMetrics(), resources=resources or FakeResources(),
                               executor=executor or FakeExecutor(), recorder=recorder or ListRecorder(),
-                              config={"intervalSeconds": 15, "policy": POLICY, **config},
+                              policy=parse_policy(POLICY), interval_seconds=config.get("intervalSeconds", 15),
+                              dry_run=config.get("dryRun", False),
                               clock=lambda: NOW)
 
 
@@ -117,6 +123,23 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(executor.calls, [])
         self.assertEqual({r["kind"] for r in recorder.records}, {"cycle-error"})
 
+    def test_incomplete_snapshot_fails_decision_without_updating_history(self):
+        class MissingService(FakeResources):
+            def read(self):
+                observation = super().read()
+                del observation.resources["services"]["carts"]
+                return observation
+
+        recorder, executor = ListRecorder(), FakeExecutor()
+        controller = build(resources=MissingService(), recorder=recorder, executor=executor)
+        result = controller.reconcile(now=NOW)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "decide")
+        self.assertFalse(controller.history)
+        self.assertFalse(executor.calls)
+        self.assertEqual([(row["service"], row["stage"]) for row in recorder.records],
+                         [("catalog", "decide"), ("carts", "decide")])
+
     def test_executor_failure_is_recorded_not_raised(self):
         recorder = ListRecorder()
         build(executor=FakeExecutor(fail=True), recorder=recorder).reconcile(now=NOW)
@@ -144,13 +167,11 @@ class ObserveCompatibilityTest(unittest.TestCase):
     """验证观测模块能将控制器输出的 JSONL 日志转换为决策事件。"""
 
     def test_lines_parse_into_decision_events(self):
-        try:
-            from cli.services.shared.events import controller_decisions
-        except ImportError:
-            self.skipTest("course/src not on PYTHONPATH")
+        from cli.services.shared.events import controller_decisions
+
         class WindowMetrics(FakeMetrics):
-            def read(self, services, *, at):
-                samples = super().read(services, at=at)
+            def read(self, targets, *, at):
+                samples = super().read(targets, at=at)
                 samples["catalog"]["cpu"]["windowSeconds"] = 12.5
                 samples["carts"]["qps"].update(valid=False, reason="counter reset", windowSeconds=17)
                 del samples["carts"]["cpu"]
@@ -197,18 +218,21 @@ class SnapshotResources:
             return {"desired": n, "created": n, "scheduled": n, "ready": n, "terminating": 0,
                     "podCpuMilli": 256, "podMemoryMi": 256}
         used = 256 * sum(self.desired)
-        return {"observedAt": NOW.isoformat(),
-                "services": {"catalog": pod(self.desired[0]), "carts": pod(self.desired[1])},
-                "nodes": [{"name": "w1", "freeCpuMilli": 4000, "freeMemoryMi": 8000,
-                           "targetCpuMilli": used, "targetMemoryMi": used}],
-                "quota": self.quota, "pending": []}
+        resources = {
+            "observedAt": NOW.isoformat(),
+            "services": {"catalog": pod(self.desired[0]), "carts": pod(self.desired[1])},
+            "nodes": [{"name": "w1", "freeCpuMilli": 4000, "freeMemoryMi": 8000,
+                       "targetCpuMilli": used, "targetMemoryMi": used}],
+            "quota": self.quota, "pending": [],
+        }
+        return Observation(resources, {"catalog": (), "carts": ()})
 
 
 class StaleMetrics:
-    def read(self, services, *, at):
+    def read(self, targets, *, at):
         old = "2026-12-13T11:50:00+00:00"  # 10 minutes before NOW, staleSeconds is 45
         stale = {"value": 1, "valid": True, "at": old, "windowSeconds": 15}
-        return {name: {"qps": dict(stale), "cpu": dict(stale)} for name in services}
+        return {name: {"qps": dict(stale), "cpu": dict(stale)} for name in targets}
 
 
 class WriteFailureTest(unittest.TestCase):
@@ -276,7 +300,7 @@ class StopDuringCycleTest(unittest.TestCase):
             stop.set()  # 第一条请求尚未返回时收到停止信号。
             return body
 
-        executor = build_replica_executor({"namespace": "test", "policy": POLICY}, request)
+        executor = ScaleExecutor(KubeView(request, "test"), ["catalog", "carts"])
         board = api.StatusBoard()
         board.mark_config("abc")
         controller = build(metrics=FakeMetrics(qps=(120, 90)), executor=executor)
@@ -295,9 +319,9 @@ class StopDuringCycleTest(unittest.TestCase):
         stop, executor = threading.Event(), FakeExecutor()
 
         class StoppingMetrics(FakeMetrics):
-            def read(self, services, *, at):
+            def read(self, targets, *, at):
                 stop.set()  # SIGTERM arrives while the cycle is reading metrics
-                return super().read(services, at=at)
+                return super().read(targets, at=at)
 
         summary = build(metrics=StoppingMetrics(), executor=executor).reconcile(now=NOW, stop_event=stop)
         self.assertEqual(executor.calls, [])

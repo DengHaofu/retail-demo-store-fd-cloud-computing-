@@ -9,7 +9,6 @@ Exit codes follow the CLI contract: 0 ok, 1 runtime failure, 2 usage error.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import signal
 import sys
@@ -18,38 +17,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
-from .core import ParameterError, parse_policy
-
-
-class ConfigError(ValueError):
-    """配置文件缺失或非法 / config file missing or invalid."""
-
-
-REQUIRED = ("namespace", "intervalSeconds", "httpPort", "policy")
+from . import api
+from .runtime import ConfigError, build_controller, parse_config, read_config
 
 
 def load_config(path: Path) -> tuple[dict[str, object], str]:
-    """读取 ConfigMap 挂载的 JSON；返回 (配置, sha256)。参数不烘进镜像。"""
-    try:
-        raw = Path(path).read_bytes()
-    except OSError as error:
-        raise ConfigError(f"cannot read config {path}: {error}") from error
-    try:
-        config = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ConfigError(f"invalid JSON in {path}: {error}") from error
-    if not isinstance(config, dict):
-        raise ConfigError("config must be a JSON object")
-    missing = [key for key in REQUIRED if key not in config]
-    if missing:
-        raise ConfigError(f"config missing keys: {', '.join(missing)}")
-    if not isinstance(config["intervalSeconds"], (int, float)) or config["intervalSeconds"] <= 0:
-        raise ConfigError("intervalSeconds must be > 0")
-    try:
-        parse_policy(config["policy"])
-    except ParameterError as error:
-        raise ConfigError(str(error)) from error
-    return config, hashlib.sha256(raw).hexdigest()
+    """保留部署镜像校验和宿主调试使用的原始配置及摘要接口。"""
+    data, digest = read_config(path)
+    parse_config(data)
+    return data, digest
 
 
 def _log(event: str, **fields: object) -> None:
@@ -59,20 +35,11 @@ def _log(event: str, **fields: object) -> None:
 
 def start(config_path: Path) -> int:
     """集群内前台常驻；收到 SIGTERM 先停决策，等在途写入结束后再退出。"""
-    from . import adapters, api
-    from .controller import CapacityController
-
-    config, digest = load_config(config_path)
+    data, digest = read_config(config_path)
+    config = parse_config(data)
     board = api.StatusBoard()
     board.mark_config(digest)
-    controller = CapacityController(
-        metrics=adapters.build_metrics_reader(config),
-        resources=adapters.build_resource_reader(config),
-        executor=adapters.build_replica_executor(config),
-        recorder=adapters.build_decision_recorder(config),
-        config=config,
-        on_cycle=board.update,
-    )
+    controller = build_controller(config, on_cycle=board.update)
     stop_event = threading.Event()
 
     def on_signal(signum: int, _frame: object) -> None:
@@ -82,9 +49,9 @@ def start(config_path: Path) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    server = api.serve(board, port=int(config["httpPort"]))  # type: ignore[arg-type]
-    _log("started", configSha256=digest, namespace=config["namespace"],
-         dryRun=bool(config.get("dryRun", False)), interval=config["intervalSeconds"])
+    server = api.serve(board, port=config.http_port)
+    _log("started", configSha256=digest, namespace=config.namespace,
+         dryRun=config.dry_run, interval=config.interval_seconds)
     try:
         controller.run(stop_event=stop_event)
     finally:
@@ -97,8 +64,10 @@ def start(config_path: Path) -> int:
 
 
 def _debug_url(config: Mapping[str, object], path: str) -> str:
-    debug = config.get("debug") if isinstance(config.get("debug"), Mapping) else {}
-    base = str(debug.get("statusUrl") or f"http://127.0.0.1:{config['httpPort']}")  # type: ignore[union-attr]
+    debug = config.get("debug")
+    if not isinstance(debug, Mapping):
+        debug = {}
+    base = str(debug.get("statusUrl") or f"http://127.0.0.1:{config['httpPort']}")
     return base.rstrip("/") + path
 
 

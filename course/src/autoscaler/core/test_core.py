@@ -1,6 +1,7 @@
 """core.decide 的离线单元测试：上升、回落、预算不足、指标异常 + 确定性。"""
 from datetime import datetime, timedelta, timezone
 import unittest
+from unittest.mock import patch
 
 from autoscaler.core import InputError, ParameterError, decide, parse_policy
 
@@ -168,6 +169,12 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(out["services"]["carts"]["budget"]["limitedBy"], "quota-cpu")
         self.assertEqual(run(m, r), out)
 
+    def test_config_order_breaks_equal_pressure_ties(self):
+        policy = {**POLICY, "services": list(reversed(POLICY["services"]))}
+        out = run(metrics(200, 120), resources(svc(1), svc(1), quota=self.QUOTA), policy=policy)
+        self.assertEqual(out["budget"]["fairShare"], {"carts": 2, "catalog": 1})
+        self.assertEqual(out["changes"], {"carts": 2})
+
     def test_higher_pressure_wins_the_spare_replica(self):
         out = run(metrics(200, 60), resources(svc(1), svc(1, memory=512), quota=self.QUOTA))
         self.assertEqual(out["budget"]["fairShare"], {"catalog": 2, "carts": 1})
@@ -205,6 +212,15 @@ class BudgetTest(unittest.TestCase):
         out = run(metrics(150, 50), resources(svc(1), svc(2, memory=512, created=2, scheduled=1), nodes=nodes))
         self.assertEqual(out["services"]["catalog"]["final"], 1)
 
+    def test_uncreated_pod_reserves_quota_before_scale_up(self):
+        quota = dict(self.QUOTA, hardCpuMilli=768)
+        state = resources(svc(1), svc(2, created=1), quota=quota)
+        out = run(metrics(200, 60), state)
+        self.assertEqual(out["budget"]["fairShare"], {"catalog": 2, "carts": 1})
+        self.assertEqual(out["changes"], {"carts": 1})
+        budget = out["services"]["catalog"]["budget"]
+        self.assertEqual((budget["limitedBy"], budget["deferredReplicas"]), ("quota-cpu", 1))
+
     def test_node_fragmentation_is_detected(self):
         # 400m CPU free in total but split 200m + 200m: a 256m pod fits on no single node.
         split = [{"name": "w1", "freeCpuMilli": 200, "freeMemoryMi": 4000, "targetCpuMilli": 0, "targetMemoryMi": 0},
@@ -226,6 +242,21 @@ class BudgetTest(unittest.TestCase):
 
 
 class ContractTest(unittest.TestCase):
+    def test_preparsed_policy_reuses_validation_and_preserves_decision(self):
+        sample = metrics(200, 20)
+        state = resources(svc(1), svc(3))
+        expected = run(sample, state)
+        policy = parse_policy(POLICY)
+        with patch("autoscaler.core.decision.parse_policy") as parse:
+            self.assertEqual(run(sample, state, policy=policy), expected)
+            parse.assert_not_called()
+
+    def test_missing_qps_key_does_not_disable_the_signal(self):
+        service = dict(POLICY["services"][0])
+        del service["qpsPerPod"]
+        with self.assertRaisesRegex(ParameterError, "missing 'qpsPerPod'"):
+            parse_policy({**POLICY, "services": [service]})
+
     def test_rejects_bad_parameters(self):
         bad = {**POLICY, "services": [{**POLICY["services"][0], "maxReplicas": 0}]}
         with self.assertRaises(ParameterError):

@@ -1,18 +1,10 @@
-"""控制器所需能力（协议）与数据形状；零依赖。
-
-The four capabilities the controller needs. Adapters implement them with `lib`;
-tests implement them with fakes. Data travels as plain JSON-friendly dicts so a
-decision can be logged exactly as it was computed. Shapes are documented with
-TypedDicts below (documentation only: nothing is enforced at runtime).
-"""
+"""控制器与适配器之间的观测、写入和记录契约。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, TypedDict
-
-
-# ----------------------------------------------------------------- MetricsReader output
 
 
 class Signal(TypedDict, total=False):
@@ -26,12 +18,6 @@ class Signal(TypedDict, total=False):
 class ServiceMetrics(TypedDict, total=False):
     qps: Signal
     cpu: Signal
-
-
-# metrics snapshot = {service_name: ServiceMetrics}
-
-
-# ----------------------------------------------------------------- ResourceReader output
 
 
 class ServiceResources(TypedDict):
@@ -53,6 +39,7 @@ class NodeResources(TypedDict):
 
 
 class QuotaResources(TypedDict, total=False):
+    name: str
     hardCpuMilli: float | None
     hardMemoryMi: float | None
     usedCpuMilli: float
@@ -69,18 +56,37 @@ class ResourceSnapshot(TypedDict):
     pending: list[dict[str, object]]    # unscheduled target pods with reason (for the record)
 
 
-# ----------------------------------------------------------------- protocols
+@dataclass(frozen=True)
+class PodTarget:
+    """本轮已识别的运行中 Pod。CPU 使用全部目标，QPS 只采集已就绪的目标。"""
+
+    name: str
+    uid: str
+    ip: str | None
+    ready: bool
+    container_count: int
+
+
+MetricTargets = Mapping[str, tuple[PodTarget, ...]]
+
+
+@dataclass(frozen=True)
+class Observation:
+    """来自同一批 Pod 的预算视图与采集目标，生命周期限于一个协调周期。"""
+
+    resources: ResourceSnapshot
+    targets: MetricTargets
 
 
 class MetricsReader(Protocol):
-    def read(self, services: Sequence[str], *, at: datetime) -> Mapping[str, object]:
-        """返回 {service: ServiceMetrics}；缺失或失败标 valid=false，不得填零。"""
+    def read(self, targets: MetricTargets, *, at: datetime) -> Mapping[str, ServiceMetrics]:
+        """只采集本轮目标。缺失或失败标为无效，不补零。"""
         ...
 
 
 class ResourceReader(Protocol):
-    def read(self) -> Mapping[str, object]:
-        """返回 ResourceSnapshot；读取失败必须抛异常（没有资源视图就不能决策）。"""
+    def read(self) -> Observation:
+        """读取失败必须抛异常，本轮不再决策或写入。"""
         ...
 
 

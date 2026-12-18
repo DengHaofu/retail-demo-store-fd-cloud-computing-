@@ -58,7 +58,10 @@ class StatusBoard:
                 self.last_success_at = str(summary.get("ts"))
             else:
                 self.cycle_errors_total += 1
-            for result in (summary.get("execution") or {}).values():  # type: ignore[union-attr]
+            execution = summary.get("execution")
+            if not isinstance(execution, Mapping):
+                return
+            for result in execution.values():
                 status = result.get("status") if isinstance(result, Mapping) else None
                 if status == "accepted":
                     self.writes_total += 1
@@ -143,6 +146,7 @@ def serve(board: StatusBoard, host: str = "0.0.0.0", port: int = 8080) -> Thread
                 body, code, kind = metrics(board).encode(), 200, "text/plain; version=0.0.4"
             else:
                 route = {"/healthz": healthz, "/readyz": readyz, "/status": status_snapshot}.get(path)
+                payload: Mapping[str, object]
                 if route is None:
                     code, payload = 404, {"ok": False, "error": "not found"}
                 else:
