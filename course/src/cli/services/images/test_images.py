@@ -1,4 +1,4 @@
-"""Image skip decisions must match the digest-derived tag on every target worker."""
+"""离线测试镜像准备、锁文件更新、节点缓存和运行时镜像核验。"""
 import json
 import unittest
 import tempfile
@@ -6,20 +6,35 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from cli.services.settings import ProjectSettings
+from cli.services.shared.settings import ProjectSettings
 
-from .images import _node_images_ready, _pull, prepare_images, prepare_metrics, verify_running_images
-from . import ServiceError as DeploymentError
+from . import prepare_images, prepare_metrics, verify_running_images
+from .prepare import _pull
+from .runtime import node_images_ready
+from .. import ServiceError as DeploymentError
 
 
 class PrepareImageTests(unittest.TestCase):
     source = 'registry.example/app:1'
     digest = 'registry.example/app@sha256:locked'
 
+    def test_unknown_mode_or_missing_controller_rejected_before_retail_work(self):
+        for mode in ("typo", "autoscaler"):
+            for reuse in (False, True):
+                tools = Mock(control_plane={"controller": None})
+                with (self.subTest(mode=mode, reuse=reuse),
+                      patch("cli.services.images.prepare._prepare_retail") as prepare,
+                      patch("cli.services.images.prepare.locked_images") as read):
+                    with self.assertRaises(DeploymentError):
+                        prepare_images(tools, mode=mode, reuse_retail=reuse)
+                    prepare.assert_not_called()
+                    read.assert_not_called()
+                    self.assertFalse(tools.mock_calls)
+
     def test_only_autoscaler_prepares_the_separate_controller_image(self):
         tools = Mock(control_plane={"controller": {"manifest": "controller.yaml"}})
-        with (patch("cli.services.images.locked_images", side_effect=lambda _: {"images": []}),
-              patch("cli.services.controller_image.prepare", return_value={"localRef": "b2"}) as prepare):
+        with (patch("cli.services.images.prepare.locked_images", side_effect=lambda _: {"images": []}),
+              patch("cli.services.images.controller.prepare", return_value={"localRef": "b2"}) as prepare):
             for mode in ("fixed", "hpa"):
                 self.assertEqual(prepare_images(tools, mode=mode, reuse_retail=True), {"images": []})
             prepare.assert_not_called()
@@ -45,14 +60,14 @@ class PrepareImageTests(unittest.TestCase):
             save=Mock(side_effect=lambda name, value: value), check_lease=check_lease or Mock())
         self.env = env
         env.kind_load.return_value = {'retail-course/app:1-locked': 'sha256:' + 'a' * 64}
-        with patch('cli.services.images.sha256_file', return_value='binary'), \
-             patch('cli.services.images.capabilities', return_value={}), \
-             patch('cli.services.images.require_archive_support'), \
-             patch('cli.services.images._present', return_value=present), \
-             patch('cli.services.images._pull') as pull_mock, \
-             patch('cli.services.images._inspect', return_value={
+        with patch('cli.services.images.runtime.sha256_file', return_value='binary'), \
+             patch('cli.services.images.prepare.capabilities', return_value={}), \
+             patch('cli.services.images.prepare.require_archive_support'), \
+             patch('cli.services.images.runtime.present', return_value=present), \
+             patch('cli.services.images.prepare._pull') as pull_mock, \
+             patch('cli.services.images.runtime.inspect_image', return_value={
                  'Id': image_id, 'Os': 'linux', 'Architecture': platform, 'RepoDigests': digests}), \
-             patch('cli.services.images._node_images_ready', side_effect=[False, after]):
+             patch('cli.services.images.runtime.node_images_ready', side_effect=[False, after]):
             result = prepare_images(env)
             if not present:
                 pull_mock.assert_called_once_with(env, self.digest if old else self.source)
@@ -61,7 +76,7 @@ class PrepareImageTests(unittest.TestCase):
         return result['images'][0]
 
     def test_storage_driver_id_change_preserves_registry_lock(self):
-        """存储驱动改变 Id 语义时，锁文件与本地标签都不受影响。"""
+        """Docker 存储驱动返回不同的镜像 ID 时，锁文件和本地标签应保持不变。"""
         for image_id in ('sha256:config', 'sha256:index'):
             with self.subTest(image_id=image_id):
                 result = self.run_prepare(image_id, [self.digest])
@@ -146,13 +161,13 @@ class PrepareImageTests(unittest.TestCase):
             'kind': {'sha256': 'binary'}, 'docker': {'platform': 'linux/amd64'}})
         env.container_images = [{'name': i['name'], 'image': i['sourceRef']} for i in reversed(expected)]
         env.save.side_effect = lambda name, value: value
-        with patch('cli.services.images.sha256_file', return_value='binary'), \
-             patch('cli.services.images.capabilities', return_value={}), \
-             patch('cli.services.images.require_archive_support'), \
-             patch('cli.services.images._inspect', side_effect=lambda env, ref: {
+        with patch('cli.services.images.runtime.sha256_file', return_value='binary'), \
+             patch('cli.services.images.prepare.capabilities', return_value={}), \
+             patch('cli.services.images.prepare.require_archive_support'), \
+             patch('cli.services.images.runtime.inspect_image', side_effect=lambda env, ref: {
                  'Os': 'linux', 'Architecture': 'amd64', 'RepoDigests': [ref]}), \
-             patch('cli.services.images._node_images_ready', return_value=True), \
-             patch('cli.services.images.write_json_atomic') as write:
+             patch('cli.services.images.runtime.node_images_ready', return_value=True), \
+             patch('cli.services.images.prepare.write_json_atomic') as write:
             self.assertEqual(prepare_images(env)['images'], expected)
         write.assert_not_called()
         env.kind_load.assert_not_called()
@@ -186,6 +201,25 @@ class PrepareImageTests(unittest.TestCase):
 
 
 class NodeImageTests(unittest.TestCase):
+    def test_import_selects_workers_or_explicit_nodes_and_checks_lease_before_kind(self):
+        from . import image_tools
+
+        settings = ProjectSettings()
+        workers = [n["name"] for n in settings.cluster_config["nodes"] if n["role"] == "worker"]
+        check, run = Mock(), Mock()
+        tools = image_tools(settings, [], docker_run=Mock(), run_logged=run,
+                            log=Mock(), save=Mock(), check_lease=check)
+        with (patch("cli.services.images.runtime.check_kind"),
+              patch("cli.services.images.runtime.load_archive") as archive):
+            tools.kind_load(["store"])
+            self.assertEqual(archive.call_args.args[4], workers)
+            tools.kind_load(["metrics"], nodes=["control-plane"])
+            self.assertEqual(archive.call_args.args[4], ["control-plane"])
+            check.side_effect = DeploymentError("lost")
+            with self.assertRaisesRegex(DeploymentError, "lost"):
+                archive.call_args.args[1]("load", "image-archive")
+            run.assert_not_called()
+
     def test_skip_requires_all_workers_and_matching_config_digest(self):
         expected = [{'localRef': 'retail-course/app:locked', 'configDigest': 'sha256:' + 'a'*64}]
         good = {'images': [{'repoTags': ['docker.io/retail-course/app:locked'], 'id': expected[0]['configDigest']}]}
@@ -199,13 +233,13 @@ class NodeImageTests(unittest.TestCase):
                                               {'name': 'w1', 'role': 'worker'},
                                               {'name': 'w2', 'role': 'worker'}]},
                     docker_run=Mock(side_effect=[json.dumps(good), json.dumps(second)]))
-                self.assertEqual(_node_images_ready(env, expected), ready)
+                self.assertEqual(node_images_ready(env, expected), ready)
                 self.assertEqual([c.args[1] for c in env.docker_run.call_args_list], ['w1', 'w2'])
 
     def test_inspection_failure_does_not_skip_import(self):
         env = SimpleNamespace(cluster_config={'nodes': [{'name': 'w1', 'role': 'worker'}]},
                               docker_run=Mock(side_effect=DeploymentError('unavailable')))
-        self.assertFalse(_node_images_ready(env, [{'localRef': 'app', 'configDigest': 'sha256:'+'a'*64}]))
+        self.assertFalse(node_images_ready(env, [{'localRef': 'app', 'configDigest': 'sha256:'+'a'*64}]))
         env.docker_run.assert_called_once()
 
     def test_running_pod_must_resolve_to_the_locked_config(self):

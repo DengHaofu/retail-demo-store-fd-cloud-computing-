@@ -15,7 +15,7 @@ class EvidenceRelTest(unittest.TestCase):
                              str(Path(tmp) / "a.json"))
 
     def test_inside_repo_is_relative(self):
-        from cli.services.settings import REPO_ROOT
+        from cli.services.shared.settings import REPO_ROOT
         path = REPO_ROOT / "course" / "src" / "cli" / "services" / "records.py"
         self.assertEqual(records.evidence_rel(path),
                          str(Path("course/src/cli/services/records.py")))

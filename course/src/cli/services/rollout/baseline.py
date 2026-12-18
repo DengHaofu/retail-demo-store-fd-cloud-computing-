@@ -1,4 +1,4 @@
-"""商城固定基线的放置校验、安装、就绪与漂移检查。"""
+"""评估资源是否足够，安装商城基线，核验副本、持久卷和运行中的镜像。"""
 from __future__ import annotations
 
 import time
@@ -10,12 +10,12 @@ from cli.services import ServiceError, images, require
 from cli.services.manifests import Catalog
 from lib.kubernetes import effective_requests, quantity
 
-from .modes import Control, hpa, live_mode
+from .modes import Control, live_mode
 
 
 @dataclass(frozen=True)
 class Rollout:
-    """切换期间的有限操作。锁的生命周期与证据目录由外层管理。"""
+    """汇集部署和核验所需的配置、资源目录和操作回调。命令层管理操作锁和证据目录。"""
 
     control: Control
     catalog: Catalog
@@ -23,7 +23,8 @@ class Rollout:
     ensure_namespace: Callable[[str], None]
     ensure_table: Callable[[], object]
     snapshot: Callable[[], dict]
-    state: Callable[..., dict]
+    read_state: Callable[[], dict]
+    record_phase: Callable[..., dict]
     locked: list[dict] | None = None
 
 
@@ -39,7 +40,10 @@ class VerificationResult(TypedDict):
 
 
 def preflight(ops: Rollout, items: Sequence[Mapping], *, switching: bool = False) -> dict:
-    """部署前核对节点、归属、无 HPA、配额与单节点可放置性。"""
+    """核对节点、命名空间归属和资源配额，估算各副本能否分配到工作节点。
+
+    切换模式时允许旧 HPA 暂时保留，其他情况下要求业务命名空间内没有 HPA。
+    """
     control = ops.control
     nodes = ops.validate_cluster()
     if control.cluster.get_optional("namespace", control.namespace):
@@ -68,7 +72,7 @@ def preflight(ops: Rollout, items: Sequence[Mapping], *, switching: bool = False
             require(type(replicas) is int and replicas >= 0, "Invalid workload replica count")
             request = effective_requests(item["spec"]["template"])
             requested.append((item["metadata"]["name"], replicas, (request["cpu"], request["memory"])))
-    # 先按副本数核对总额，通过后再逐个放置，避免为超额副本生成巨大的中间列表。
+    # 先核对资源总量，再模拟逐个副本的调度，避免为超出配额的副本生成庞大的列表。
     total = [sum(count * value[index] for _, count, value in requested) for index in (0, 1)]
     quota = next(item for item in items if item["kind"] == "ResourceQuota")["spec"]["hard"]
     require(total[0] <= quantity(quota["requests.cpu"]) <= sum(value[0] for value in remaining.values()),
@@ -97,7 +101,7 @@ def preflight(ops: Rollout, items: Sequence[Mapping], *, switching: bool = False
 
 
 def install_baseline(ops: Rollout, items: Sequence[Mapping]) -> dict:
-    """先后端后业务地应用清单；DynamoDB 表只在缺失时创建。"""
+    """先部署后端，等后端就绪后检查并按需创建 DynamoDB 表，最后部署业务服务。"""
     control = ops.control
     business = [item for item in items if item["kind"] == "Deployment"
                 and item["metadata"]["name"] in ops.catalog.business_services]
@@ -115,15 +119,17 @@ def install_baseline(ops: Rollout, items: Sequence[Mapping]) -> dict:
     control.cluster.apply(business, dry_run=False)
     for name in ops.catalog.business_services:
         control.cluster.wait_workload("deployment", name, namespace=control.namespace)
-    return verify_deployment(ops)
+    result = verify_baseline(ops)
+    control.save("verify-baseline", result)
+    return result
 
 
 class RolloutPending(ServiceError):
-    """A snapshot taken while the controller is changing replica counts."""
+    """工作负载的实际副本数或就绪状态尚未达到预期。"""
 
 
-def verify_deployment(ops: Rollout) -> VerificationResult:
-    """只读核验工作负载和镜像。自动模式允许短暂收敛，超时或漂移即失败。"""
+def verify_baseline(ops: Rollout, *, check_lease: bool = True) -> VerificationResult:
+    """检查工作负载、PVC 和镜像。自动伸缩期间若副本尚未就绪，可在超时前重试。"""
     control = ops.control
     deadline = time.monotonic() + control.cluster.operation_timeout_seconds
     while True:
@@ -132,7 +138,8 @@ def verify_deployment(ops: Rollout) -> VerificationResult:
         except RolloutPending:
             if live_mode(control) not in ("autoscaler", "hpa") or time.monotonic() >= deadline:
                 raise
-            control.check_lease()
+            if check_lease:
+                control.check_lease()
             time.sleep(2)
 
 
@@ -187,15 +194,6 @@ def _verify_once(ops: Rollout) -> VerificationResult:
     if pending or len(ready) != len(active) or len(active) != desired_total:
         raise RolloutPending(f"Workloads have not converged: {pending}, "
                              f"ready={len(ready)}, active={len(active)}, desired={desired_total}")
-    if mode == "hpa":
-        expected_hpas = {item["metadata"]["name"]: item["spec"] for item in (control.hpas or hpa.objects(control))}
-        for item in hpas:
-            require(item["metadata"].get("labels", {}).get("course.retail/managed-by") == "environment",
-                    "Unowned HPA")
-            expected = expected_hpas.get(item["metadata"]["name"])
-            require(expected is not None and all(item["spec"].get(key) == expected[key]
-                                                 for key in ("scaleTargetRef", "minReplicas", "maxReplicas", "metrics", "behavior")),
-                    "HPA configuration drift")
     result: VerificationResult = {
         "passed": True, "namespace": control.namespace, "readyPods": len(active),
         "boundPVCs": len(pvc), "hpaCount": len(hpas),
@@ -203,5 +201,4 @@ def _verify_once(ops: Rollout) -> VerificationResult:
         "mode": mode,
         "metricsApiInstalled": bool(control.cluster.apiservice("v1beta1.metrics.k8s.io")),
     }
-    control.save("verify-result", result)
     return result

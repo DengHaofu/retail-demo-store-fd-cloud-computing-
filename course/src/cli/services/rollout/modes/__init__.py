@@ -1,4 +1,4 @@
-"""三种部署模式的接口、注册表与共同的控制方断言。"""
+"""定义模式驱动的公共接口，检查副本控制权并管理控制资源预留。"""
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -8,19 +8,13 @@ from typing import Protocol
 from lib.kubernetes import Cluster, quantity
 from cli.services import OWNER, require
 from cli.services.images import ImageTools
-from cli.services.state import read_control_mode
-
-
-@dataclass(frozen=True)
-class Bundle:
-    objects: list[dict]
-    image: dict
-    identity: dict
+from cli.services.manifests import Bundle, reservation_replicas
+from cli.services.shared.resources import read_control_mode
 
 
 @dataclass(frozen=True)
 class Control:
-    """控制模式驱动只接收本次操作使用的配置、传输和受限回调。"""
+    """为模式驱动提供集群客户端、模式配置、镜像工具和操作回调。"""
 
     cluster: Cluster
     namespace: str
@@ -47,7 +41,7 @@ class Control:
 
 
 class Mode(Protocol):
-    """部署模式接口；deploy 只经 check / start / stop / status 驱动模式。"""
+    """定义各模式共用的预检、启动、停止和状态查询接口。"""
 
     def check(self, control: Control) -> Mapping[str, object]: ...
     def start(self, control: Control) -> Mapping[str, object]: ...
@@ -62,12 +56,12 @@ def moderegistry():
 
 
 def live_mode(control: Control) -> str:
-    """以实际 HPA / 控制器 Deployment / Pod 判断当前控制方，不信任状态记录。"""
+    """根据集群中的 HPA、控制器 Deployment 和 Pod 判断当前由谁控制副本数。"""
     return read_control_mode(control.cluster, control.namespace, control.control_ns, control.controller, control.targets)
 
 
 def metrics_available(control: Control) -> bool:
-    """Metrics API 可用且两个目标服务当前 Pod 都有指标。"""
+    """检查 Metrics API 是否可用，并确认伸缩目标下所有未进入终止流程的 Pod 都有指标。"""
     service = control.cluster.apiservice("v1beta1.metrics.k8s.io")
     if not service or not any(condition["type"] == "Available" and condition["status"] == "True"
                               for condition in service.get("status", {}).get("conditions", [])):
@@ -80,20 +74,16 @@ def metrics_available(control: Control) -> bool:
 
 
 def stop_controllers(control: Control) -> dict:
-    """停止当前所有副本控制方并确认；失败时不启动新模式。"""
-    control.check_lease()
-    hpas = control.cluster.get("hpa", namespace=control.namespace)["items"]
-    require(all(item["metadata"].get("labels", {}).get("course.retail/managed-by") == "environment"
-                and item["spec"]["scaleTargetRef"]["name"] in control.targets for item in hpas),
-            "Unowned or unexpected HPA")
-    for item in hpas:
-        control.check_lease()
-        control.cluster.delete("hpa", item["metadata"]["name"], namespace=control.namespace)
-    require(not control.cluster.get("hpa", namespace=control.namespace)["items"], "HPA deletion not confirmed")
-    from . import autoscaler
-    stopped = autoscaler.stop(control)
-    return {"hpasDeleted": [item["metadata"]["name"] for item in hpas],
-            "controllerStopped": stopped["controllerStopped"]}
+    """依次停用 HPA 和 B2 控制器，确认两者都已停止控制副本数。"""
+    modes = moderegistry()
+    hpas = modes["hpa"].stop(control)
+    stopped = modes["autoscaler"].stop(control)
+    return {"hpasDeleted": hpas["deleted"], "controllerStopped": stopped["controllerStopped"]}
+
+
+def reserve_fixed(control: Control) -> None:
+    """在原控制方退出后恢复 fixed 模式的资源预留，等待副本数和配额用量更新。"""
+    set_reservation(control, "fixed")
 
 
 def assert_only_owner(control: Control, mode: str) -> dict:
@@ -121,16 +111,8 @@ def assert_only_owner(control: Control, mode: str) -> dict:
     }
 
 
-def reservation_replicas(control: Control, mode: str) -> int:
-    value = control.params(mode).get("reservationReplicas")
-    require(isinstance(value, int) and not isinstance(value, bool) and value >= 0,
-            f"{mode}: reservationReplicas must be a non-negative integer")
-    require(value == (0 if mode == "autoscaler" else 1), f"{mode}: invalid control reservation")
-    return value
-
-
 def set_reservation(control: Control, mode: str) -> None:
-    """Called only after the previous controller has completely exited."""
+    """在原控制方退出后调整资源预留，等待预留副本数和配额用量达到目标值。"""
     control.check_lease()
     count = reservation_replicas(control, mode)
     current = control.cluster.get("deployment", control.reservation, namespace=control.control_ns)

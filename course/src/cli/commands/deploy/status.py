@@ -1,4 +1,4 @@
-"""状态与平台验收入口，负责合并操作记录和输出预算证据。"""
+"""按 status 命令的参数查询平台状态或启动验收，并按需生成预算报告。"""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -10,10 +10,8 @@ from . import DeployContext, command_run
 
 
 def snapshot(env: DeployContext) -> dict:
-    """给已有 status 消费方保留诊断模式和原始部署记录。"""
-    current = state.read_status(env.cluster, env.settings, env.namespace)
-    recorded = {} if current["mode"] == "missing" else env.state()
-    return {**current, "mode": state.status_mode(current["mode"], recorded), "recordedState": recorded}
+    """调用状态服务，返回包含当前模式和原始部署记录的诊断快照。"""
+    return state.diagnostic_snapshot(env.cluster, env.settings, env.namespace, env.state)
 
 
 def budget_snapshot(env: DeployContext) -> dict:

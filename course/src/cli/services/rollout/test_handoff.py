@@ -1,11 +1,10 @@
-"""模式交接、并发与恢复的离线故障注入。"""
+"""模拟计划过期、租约丢失和切换失败，验证控制权交接和恢复流程。"""
 import unittest
 from unittest.mock import MagicMock, patch
 
 from cli.services import OWNER, ServiceError
-from cli.services import rollout
 from cli.services.manifests import DeploymentSpec
-from . import baseline
+from . import baseline, execution
 from .modes import Control, set_reservation
 from .planning import Action, Current, plan_deployment
 
@@ -51,39 +50,39 @@ class HandoffTests(unittest.TestCase):
         self.check = MagicMock()
         self.config = {"controlNamespace": "control", "reservationDeployment": "reserve"}
         control = Control(self.cluster, "store", self.config, [], MagicMock(), self.check, MagicMock(), MagicMock())
-        self.ops = rollout.Rollout(control, MagicMock(), MagicMock(), MagicMock(), MagicMock(),
-                                   MagicMock(), MagicMock())
+        self.ops = execution.Rollout(control, MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+                                   MagicMock(), MagicMock(), MagicMock())
         self.modes = {key: MagicMock() for key in ("fixed", "autoscaler", "hpa")}
         for mode, driver in self.modes.items():
             driver.start.side_effect = lambda control, key=mode: self.events.append(key)
-        for name in ("moderegistry", "assert_only_owner", "stop_controllers", "set_reservation",
+        for name in ("moderegistry", "stop_controllers", "set_reservation",
                      "preflight", "install_baseline", "setup_lab", "verify_deployment", "read_current"):
-            self.enterContext(patch.object(rollout, name))
-        rollout.moderegistry.return_value = self.modes
-        rollout.stop_controllers.side_effect = lambda control: self.events.append("stop")
-        rollout.set_reservation.side_effect = lambda control, mode: self.events.append("reserve-" + mode)
-        rollout.install_baseline.side_effect = lambda *args: self.events.append("baseline")
+            self.enterContext(patch.object(execution, name))
+        execution.moderegistry.return_value = self.modes
+        execution.stop_controllers.side_effect = lambda control: self.events.append("stop")
+        execution.set_reservation.side_effect = lambda control, mode: self.events.append("reserve-" + mode)
+        execution.install_baseline.side_effect = lambda *args: self.events.append("baseline")
 
     def switch(self, mode, current="fixed"):
         actual = Current(current, {})
-        rollout.read_current.return_value = actual
-        rollout.verify_deployment.return_value = {"mode": mode}
-        return rollout.apply_deployment(plan_deployment(spec_for(mode), actual), ops=self.ops)
+        execution.read_current.return_value = actual
+        execution.verify_deployment.return_value = {"mode": mode}
+        return execution.apply_deployment(plan_deployment(spec_for(mode), actual), ops=self.ops)
 
     def test_stale_plan_and_lost_lease_block_first_write(self):
         plan = plan_deployment(spec_for("hpa"), Current("fixed", {}))
-        rollout.read_current.return_value = Current("autoscaler", {})
+        execution.read_current.return_value = Current("autoscaler", {})
         with self.assertRaisesRegex(ServiceError, "changed"):
-            rollout.apply_deployment(plan, ops=self.ops)
+            execution.apply_deployment(plan, ops=self.ops)
         self.check.side_effect = ServiceError("lease lost")
         with self.assertRaisesRegex(ServiceError, "lease lost"):
             self.switch("hpa")
         self.assertEqual(self.events, [])
-        rollout.setup_lab.assert_not_called()
+        execution.setup_lab.assert_not_called()
 
     def test_switch_writes_target_hashes_before_first_snapshot(self):
         recorded = {"mode": "fixed"}
-        self.ops.state.side_effect = lambda phase, **details: recorded.update(details)
+        self.ops.record_phase.side_effect = lambda phase, **details: recorded.update(details)
         self.ops.snapshot.side_effect = lambda: {"recordedState": dict(recorded)}
         result = self.switch("hpa")
         for key, value in spec_for("hpa").identity.items():
@@ -93,12 +92,13 @@ class HandoffTests(unittest.TestCase):
         for mode in ("hpa", "autoscaler"):
             spec = spec_for(mode)
             actual = Current(mode, spec.identity)
-            rollout.read_current.return_value = actual
-            rollout.verify_deployment.return_value = {"mode": mode}
-            rollout.apply_deployment(plan_deployment(spec, actual), ops=self.ops)
+            execution.read_current.return_value = actual
+            execution.verify_deployment.return_value = {"mode": mode}
+            execution.apply_deployment(plan_deployment(spec, actual), ops=self.ops)
             self.modes[mode].check.assert_called_once()
         self.assertEqual(self.events, [])
-        self.modes["autoscaler"].verify.assert_called_once()
+        self.assertEqual([c.kwargs["target"] for c in execution.verify_deployment.call_args_list],
+                         ["hpa", "autoscaler"])
 
     def test_lost_lease_during_handoff_keeps_original_failure(self):
         def fail(control):
@@ -109,7 +109,7 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ServiceError, "start failed"):
             self.switch("autoscaler")
         self.assertEqual(self.events, ["stop", "reserve-autoscaler", "baseline"])
-        self.ops.state.assert_called_once_with("switching", requestedMode="autoscaler", error=None)
+        self.ops.record_phase.assert_called_once_with("switching", requestedMode="autoscaler", error=None)
         self.assertIn("lost lease", self.ops.control.save.call_args.args[1]["stateError"])
 
     def test_precheck_does_not_touch_owner_or_budget(self):
@@ -117,7 +117,7 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ServiceError, "image"):
             self.switch("autoscaler")
         self.assertEqual(self.events, [])
-        self.ops.state.assert_not_called()
+        self.ops.record_phase.assert_not_called()
         self.cluster.scale.assert_not_called()
 
     def test_both_directions(self):
@@ -127,11 +127,11 @@ class HandoffTests(unittest.TestCase):
                                        "stop", "reserve-fixed", "baseline", "fixed"])
 
     def test_unconfirmed_shutdown_blocks_all_starts(self):
-        rollout.stop_controllers.side_effect = TimeoutError()
+        execution.stop_controllers.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
             self.switch("fixed", "autoscaler")
         self.assertEqual(self.events, [])
-        self.assertEqual(self.ops.state.call_args.args[0], "switch-failed")
+        self.assertEqual(self.ops.record_phase.call_args.args[0], "switch-failed")
 
     def test_failure_recovers_only_after_confirmed_shutdown(self):
         self.modes["autoscaler"].start.side_effect = ServiceError("readiness failed")
@@ -139,15 +139,24 @@ class HandoffTests(unittest.TestCase):
             self.switch("autoscaler")
         self.assertEqual(self.events, ["stop", "reserve-autoscaler", "baseline",
                                        "stop", "reserve-fixed", "baseline", "fixed"])
-        self.assertEqual(self.ops.state.call_args.kwargs["lastSwitchFailure"]["recoveredMode"], "fixed")
+        self.assertEqual(self.ops.record_phase.call_args.kwargs["lastSwitchFailure"]["recoveredMode"], "fixed")
+
+    def test_recovery_must_verify_fixed_before_recording_success(self):
+        self.modes["autoscaler"].start.side_effect = ServiceError("start failed")
+        execution.verify_deployment.side_effect = ServiceError("fixed image drift")
+        with self.assertRaisesRegex(ServiceError, "start failed"):
+            self.switch("autoscaler")
+        self.assertEqual(execution.verify_deployment.call_args.kwargs["target"], "fixed")
+        self.assertEqual(self.ops.record_phase.call_args.args[0], "switch-failed")
+        self.assertIn("fixed image drift", self.ops.record_phase.call_args.kwargs["recoveryError"])
 
     def test_failed_cleanup_does_not_restore_reservation(self):
         self.modes["autoscaler"].start.side_effect = ServiceError("start")
-        rollout.stop_controllers.side_effect = [None, TimeoutError("still live")]
+        execution.stop_controllers.side_effect = [None, TimeoutError("still live")]
         with self.assertRaisesRegex(ServiceError, "start"):
             self.switch("autoscaler")
         self.assertEqual(self.events, ["reserve-autoscaler", "baseline"])
-        self.assertIn("still live", self.ops.state.call_args.kwargs["recoveryError"])
+        self.assertIn("still live", self.ops.record_phase.call_args.kwargs["recoveryError"])
 
     def test_waits_for_zero_pods_and_released_quota(self):
         self.ops.control.params.return_value = {"reservationReplicas": 0}
@@ -173,7 +182,7 @@ class ConvergenceTests(unittest.TestCase):
 
     def test_first_cycle_can_scale_while_deploy_is_verifying(self):
         self.snapshot.side_effect = [baseline.RolloutPending("carts 1/3"), {"passed": True}]
-        self.assertTrue(baseline.verify_deployment(self.env)["passed"])
+        self.assertTrue(baseline.verify_baseline(self.env)["passed"])
         self.settle.assert_called_once()
         self.env.control.check_lease.assert_called_once()
 
@@ -183,11 +192,11 @@ class ConvergenceTests(unittest.TestCase):
             self.mode.return_value = mode
             self.env.control.cluster.operation_timeout_seconds = timeout
             with self.subTest(mode=mode), self.assertRaises(baseline.RolloutPending):
-                baseline.verify_deployment(self.env)
+                baseline.verify_baseline(self.env)
         self.settle.assert_not_called()
 
     def test_no_retry_on_other_verification_errors(self):
         self.snapshot.side_effect = ServiceError("Running image drift")
         with self.assertRaisesRegex(ServiceError, "image drift"):
-            baseline.verify_deployment(self.env)
+            baseline.verify_baseline(self.env)
         self.settle.assert_not_called()

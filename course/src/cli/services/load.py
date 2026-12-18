@@ -1,4 +1,4 @@
-"""单次购物负载的计划、执行和记录核验。各窗口的写入与停止信号由调用方管理。"""
+"""校验压测计划，按窗口发起购物请求并核对记录。调用方负责写入记录和处理停止信号。"""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ from lib.kubernetes import KubernetesError
 from lib.storage import iter_jsonl
 
 from .runtime import DEFAULT_EXECUTOR, Session, utc_now
-from .state import pod_ready
+from .shared.resources import pod_ready
 
 FLOW_KINDS = ("browse", "cart", "checkout")
 RESULT_KINDS = ("success", "http4xx", "http5xx", "timeout", "connectError")
@@ -112,7 +112,7 @@ def _rate(value: object, where: str) -> float:
 
 
 def _windows(plan: dict) -> list[dict]:
-    """把阶段切成固定窗口；每窗口给出起止速率与目标到达量（梯形积分）。"""
+    """按阶段划分压测窗口，根据每个窗口的起止速率和时长计算目标请求量。"""
     result = []
     width = plan["windowSeconds"]
     offset = 0.0
@@ -137,7 +137,7 @@ def _windows(plan: dict) -> list[dict]:
 
 
 def _rates_per_second(window: dict) -> list[int]:
-    """窗口内逐秒目标到达数；总量按窗口目标取整，逐秒线性插值。"""
+    """将窗口目标请求量取整后按秒均分，再根据速率变化方向分配余数。"""
     whole = int(round(window["targetArrivals"]))
     seconds = max(1, int(round(window["seconds"])))
     if whole <= 0:
@@ -147,12 +147,12 @@ def _rates_per_second(window: dict) -> list[int]:
     ascending = window["toRps"] > window["fromRps"]
     descending = window["toRps"] < window["fromRps"]
     if ascending or descending:
-        # 沿用计划的逐秒速率分配顺序，保持对照实验的负载序列一致。
+        # 沿用原有分配顺序，升速时从窗口开头分配余数，降速时从末尾分配。
         order = range(seconds) if ascending else reversed(range(seconds))
         for index in list(order)[:remainder]:
             rates[index] += 1
     else:
-        # 平坦窗口：余数均匀间隔铺开，避免低速率到达集中在窗口前段
+        # 速率恒定时将余数均匀分散到整个窗口，避免请求集中在前几秒。
         step = seconds / remainder if remainder else 0
         for k in range(remainder):
             rates[min(seconds - 1, int((k + 0.5) * step))] += 1
@@ -160,7 +160,7 @@ def _rates_per_second(window: dict) -> list[int]:
 
 
 def _executor_target(session: Session, executor: str) -> str:
-    """把 deployment/checkout 解析为具体就绪 Pod，保证压测位置可记录、可复现。"""
+    """若指定 Deployment，按名称排序后选择第一个就绪且未进入终止流程的 Pod。若指定 Pod，则直接使用。"""
     if executor.startswith("pod/"):
         return executor
     if executor.startswith("deployment/"):
@@ -175,8 +175,8 @@ def _executor_target(session: Session, executor: str) -> str:
     raise PlanError(f"unsupported executor: {executor}")
 
 
-def _verify_records(*, records_dir: Path) -> Mapping[str, object]:
-    """核对 records 目录下的 load.jsonl；返回核对结论。"""
+def _verify_records(*, records_dir: Path, executed: int) -> Mapping[str, object]:
+    """按已执行的窗口数核对 load.jsonl 中的窗口序号和请求计数，汇总不一致的记录。"""
     records_dir = Path(records_dir)
     rows = [row for row in iter_jsonl(records_dir / "load.jsonl")
             if row.get("record") == "load"]
@@ -185,8 +185,18 @@ def _verify_records(*, records_dir: Path) -> Mapping[str, object]:
     totals = {key: 0 for key in RESULT_KINDS}
     totals.update({"issued": 0, "completed": 0, "unissued": 0, "ordersCreated": 0})
     phases: dict[str, int] = {}
-    for row in rows:
+    # 仅按文件行数检查序号会漏掉末尾丢失的窗口，因此必须对照实际执行的窗口数。
+    seen: set[int] = set()
+    for position, row in enumerate(rows):
         index = row.get("windowIndex")
+        if type(index) is not int or not 0 <= index < executed:
+            problems.append(f"row {position}: invalid window index {index!r} for {executed} executed windows")
+        elif index in seen:
+            problems.append(f"window {index}: duplicate")
+        else:
+            seen.add(index)
+            if position != index:
+                problems.append(f"window {index}: out of order at row {position}")
         window = row.get("window") or {}
         if not window.get("valid"):
             problems.append(f"window {index}: invalid ({window.get('reason')})")
@@ -215,6 +225,9 @@ def _verify_records(*, records_dir: Path) -> Mapping[str, object]:
         totals["ordersCreated"] += int(row.get("ordersCreated", 0))
         phase = str(row.get("phase", ""))
         phases[phase] = phases.get(phase, 0) + 1
+    for index in range(executed):
+        if index not in seen:
+            problems.append(f"window {index}: missing")
     return {
         "consistent": not problems,
         "problems": problems,
@@ -227,7 +240,7 @@ def _verify_records(*, records_dir: Path) -> Mapping[str, object]:
 
 
 def _decode_result(text: str, seconds: float) -> dict:
-    """只把包含完整、一致计数的执行器最后一行解码为有效结果。"""
+    """解析执行器输出的最后一行，核对请求分类与发出数、完成数是否一致。"""
     result = json.loads(text.strip().splitlines()[-1])
     target = result["targetArrivals"]
     if not _number(target) or target < 0:
@@ -247,7 +260,7 @@ def _decode_result(text: str, seconds: float) -> dict:
 
 
 class LoadRun:
-    """单次运行固定一个执行器 Pod。调用方在下一窗口前持久化本窗口结果。"""
+    """一次压测始终使用同一个执行器 Pod。调用方应在执行下一窗口前保存当前结果。"""
 
     def __init__(self, session: Session, plan: dict, windows: list[dict], executor: str,
                  script: str, now: Callable[[], datetime]) -> None:
@@ -263,7 +276,7 @@ class LoadRun:
         self.windows_planned = len(windows)
 
     def run_next(self) -> WindowResult | None:
-        """发出一个窗口的真实购物请求。执行或解码失败保留原文与无效原因，耗尽返回 None。"""
+        """执行一个压测窗口。失败时返回原始输出或错误信息，并标记窗口无效。计划执行完毕后返回 None。"""
         index = self._index
         if index == self.windows_planned:
             return None
@@ -316,9 +329,12 @@ class LoadRun:
         return WindowResult(index, record, text)
 
     def summarize(self, records_dir: Path) -> LoadSummary:
-        """只读核对本次已写负载记录。缺测保留原因，损坏的 JSONL 抛出 ValueError。"""
+        """对照已执行的窗口数汇总负载记录，区分提前停止和记录缺失。
+
+        记录数以文件中的负载记录为准。无效窗口保留失败原因，JSONL 格式错误时抛出 ValueError。
+        """
         parsed = self._plan
-        verification = _verify_records(records_dir=records_dir)
+        verification = _verify_records(records_dir=records_dir, executed=self._index)
         return {
             "record": "loadSummary", "plan": parsed["name"],
             "mix": parsed["mix"], "windowSeconds": parsed["windowSeconds"],
@@ -326,7 +342,7 @@ class LoadRun:
             "phases": parsed["phases"],
             "startedAt": self._started.isoformat(), "finishedAt": self._now().isoformat(),
             "stoppedEarly": self._index < self.windows_planned,
-            "windowsPlanned": self.windows_planned, "windowsWritten": self._index,
+            "windowsPlanned": self.windows_planned, "windowsWritten": verification["windows"],
             "location": {"executor": self.executor, "namespace": self._session.namespace},
             "verification": verification,
         }
@@ -335,7 +351,10 @@ class LoadRun:
 def prepare_load(plan_path: Path, *, executor_script: Path,
                  session_factory: Callable[[], Session] = Session,
                  now: Callable[[], datetime] = utc_now) -> LoadRun:
-    """先校验计划，非法时抛 PlanError。只读选择就绪执行器，无可用 Pod 抛 RuntimeError。"""
+    """校验压测计划并选择就绪的执行器 Pod。
+
+    计划无效时抛出 PlanError，找不到可用的执行器时抛出 RuntimeError。
+    """
     try:
         parsed = _parse_plan(load_config(plan_path))
         windows = _windows(parsed)

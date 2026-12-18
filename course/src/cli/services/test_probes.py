@@ -1,5 +1,7 @@
 """商城探针的离线测试，使用替身模拟集群执行、端口转发与 HTTP 响应。"""
 import json
+import shutil
+import subprocess
 import unittest
 from contextlib import nullcontext
 from io import BytesIO
@@ -42,6 +44,43 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.cluster.exec.call_args.args[:2], ("demo", "pod/live"))
         with self.assertRaisesRegex(ServiceError, "HTTP 503"):
             probes.service_http(self.tools, "http://catalog/")
+
+    def test_burst_rejects_invalid_count_before_exec(self):
+        self.cluster.exec.return_value = '{"ok":100,"errors":0}'
+        for count in (True, 0, -1, 2.5, "10"):
+            with self.subTest(count=count), self.assertRaises(ServiceError):
+                probes.burst(self.tools, "http://unused.invalid", count)
+        self.cluster.exec.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_burst_requests_exact_count_with_fake_http(self):
+        # 在本地执行真实脚本，替换 HTTP 模块，独立统计请求数。
+        harness = """
+        const [source, ...args] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+        let calls = 0;
+        const http = {get(url, options, cb) {
+            calls++;
+            setImmediate(() => cb({statusCode:200, resume(){}, on(event, done){done()}}));
+            return {on(){}};
+        }};
+        require('vm').runInNewContext(source, {
+            require: name => name === 'http' ? http : undefined, console, process:{argv:['node', ...args]}
+        }, {timeout:2000});
+        process.on('exit', () => console.error(calls));
+        """
+
+        def execute(namespace, executor, args):
+            self.assertEqual(args[:2], ["node", "-e"])
+            result = subprocess.run(["node", "-e", harness], input=json.dumps(args[2:]),
+                                    capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(int(result.stderr), count)
+            return result.stdout
+
+        self.cluster.exec.side_effect = execute
+        for count in (1, 10, 100):
+            with self.subTest(count=count):
+                result = probes.burst(self.tools, "http://unused.invalid", count)
+                self.assertEqual(result, {"ok": count, "errors": 0})
 
     def test_lost_lease_stops_checkout_before_the_next_post(self):
         self.tools.check_lease.side_effect = ServiceError("lost lease")

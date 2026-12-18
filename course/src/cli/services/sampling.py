@@ -10,9 +10,10 @@ from decimal import Decimal
 from lib import metrics
 from lib.kubernetes import KubernetesError, effective_requests, quantity
 
-from . import ServiceError, events as event_rules
+from . import ServiceError
 from .runtime import DEFAULT_EXECUTOR, Session, utc_now
-from .state import pod_ready
+from .shared import events as event_rules
+from .shared.resources import pod_ready
 
 FIRST_WINDOW_REASON = "first window: no previous sample"
 

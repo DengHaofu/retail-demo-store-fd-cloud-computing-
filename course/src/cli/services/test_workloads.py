@@ -1,4 +1,4 @@
-"""离线验证写入顺序、失锁保护、卷归属和失败状态，不运行外部命令。"""
+"""离线验证伸缩、停机和数据恢复时的写入顺序、租约检查、卷归属与失败处理。"""
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
@@ -8,6 +8,7 @@ from lib.config import params_sha256
 from lib.kubernetes import Cluster
 
 from . import OWNER, ServiceError, workloads
+from .rollout import Current
 
 
 class WorkloadTests(unittest.TestCase):
@@ -58,6 +59,10 @@ class WorkloadTests(unittest.TestCase):
         return workloads.reset_business_data(**self.common, **self.mutations, recorded=self.record,
                                              record_phase=self.phase, probes=self.probes)
 
+    def stop_workloads(self):
+        return workloads.stop_workloads(**self.common, **self.mutations, read_state=self.record.copy,
+                                        record_phase=self.phase)
+
     def test_scale_trigger_is_saved_before_scale_and_uid_is_preserved(self):
         seen = []
         self.trigger.side_effect = lambda payload: seen.append(("trigger", payload))
@@ -99,7 +104,10 @@ class WorkloadTests(unittest.TestCase):
         self.cluster.scale.assert_not_called()
 
     def test_stop_keeps_volumes_and_does_not_create_reset_jobs(self):
-        result = workloads.stop_workloads(**self.common, **self.mutations)
+        self.record = {"mode": "hpa", "phase": "ready"}
+        result = self.stop_workloads()
+        self.assertEqual(result["state"], self.record)
+        self.phase.assert_called_once_with("stopped", mode="fixed", error=None, lastStopAt=result["checkedAt"])
         self.stop.assert_called_once_with()
         self.reserve.assert_called_once_with()
         self.assertEqual(result["pvc"]["data"]["volume"], "disk")
@@ -111,9 +119,34 @@ class WorkloadTests(unittest.TestCase):
     def test_stop_stops_writing_as_soon_as_lease_is_lost(self):
         self.cluster.scale.side_effect = lambda *a, **k: setattr(self.check, "side_effect", ServiceError("lease lost"))
         with self.assertRaisesRegex(ServiceError, "lease lost"):
-            workloads.stop_workloads(**self.common, **self.mutations)
+            self.stop_workloads()
         self.assertEqual(self.cluster.scale.call_count, 1)
         self.reserve.assert_not_called()
+        self.phase.assert_not_called()
+
+    def test_stop_preserves_incomplete_restore_and_blocks_deployment(self):
+        for phase in ("restoring", "restore-failed"):
+            with self.subTest(phase=phase):
+                before = {"phase": phase, "error": "not empty", "catalogFingerprint": "abc"}
+                self.record = before.copy()
+                self.phase.side_effect = lambda phase, **details: self.record.update(phase=phase, **details)
+                result = self.stop_workloads()
+                self.assertEqual(result["state"], before)
+                self.assertEqual(self.record, {**before, "lastStopAt": result["checkedAt"]})
+                with self.assertRaisesRegex(ServiceError, "Restore must complete"):
+                    Current("fixed", self.record).validate()
+
+    def test_stop_checks_lease_before_recording_after_reservation(self):
+        self.reserve.side_effect = lambda: setattr(self.check, "side_effect", ServiceError("lease lost"))
+        with self.assertRaisesRegex(ServiceError, "lease lost"):
+            self.stop_workloads()
+        self.phase.assert_not_called()
+
+    def test_stop_does_not_report_success_when_state_write_fails(self):
+        self.phase.side_effect = ServiceError("write failed")
+        with self.assertRaisesRegex(ServiceError, "write failed"):
+            self.stop_workloads()
+        self.phase.assert_called_once()
 
     def test_restore_rejects_unregistered_or_unowned_bindings_before_mutation(self):
         valid = deepcopy(self.resources)

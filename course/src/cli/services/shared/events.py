@@ -1,8 +1,7 @@
-"""事件转换与合并规则：k8s 事件 / Pod 状态迁移 / 控制器日志 → events 记录。
+"""将 Kubernetes 事件、Pod 状态变化和控制器决策日志转换为统一的事件记录。
 
-只做纯转换与归一：不访问集群、不写记录文件；日志抓取等集群访问由调用方
-（observe）完成，文本交给本层解析。采样侧与查询侧共用同一口径。
-字段字典见 course/docs/tasks/T02_字段字典.md。
+采样和查询共用这些规则。调用方读取集群数据并管理去重集合，本模块不访问集群或写文件。
+记录字段见 course/docs/tasks/T02_字段字典.md。
 """
 from __future__ import annotations
 
@@ -11,7 +10,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
-from .state import pod_ready
+from .resources import pod_ready
 
 # k8s Event reason → events 记录类别；不在表内的 reason 只保留 Warning 异常类。
 # 集合与字段字典对齐：podLifecycle reason ∈ Scheduled/Created/Started/Ready/
@@ -163,7 +162,7 @@ def pod_lifecycle_transitions(
     ts: str,
     services: Sequence[str],
 ) -> tuple[dict[str, dict], list[dict]]:
-    """对比两次采样得到 就绪 / 终止完成 事件（创建与开始终止由 k8s 事件覆盖）。"""
+    """比较相邻两次采样，记录 Pod 转为就绪、开始终止和被删除的事件。"""
     now: dict[str, dict] = {}
     events: list[dict] = []
     for pod in current_pods:

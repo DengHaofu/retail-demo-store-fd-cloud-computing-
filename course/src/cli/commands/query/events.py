@@ -4,7 +4,7 @@ from pathlib import Path
 
 from cli import output
 from cli.services import views
-from cli.services.events import parse_since
+from cli.services.shared.events import parse_since
 from cli.services.runtime import Session, utc_now
 
 COMMAND = "events"

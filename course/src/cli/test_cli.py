@@ -1,4 +1,4 @@
-"""cli 命令面与输出契约的离线测试；不访问集群，不读写证据目录。"""
+"""离线验证 CLI 命令分派、输出格式、退出码和模块间的依赖关系。"""
 
 import ast
 import contextlib
@@ -22,7 +22,7 @@ from cli.services import images, manifests, rollout, workloads
 
 
 class CliContractTest(unittest.TestCase):
-    """验证 README 第 3 节的命令面、JSON 契约与退出码。"""
+    """验证命令行参数、JSON 输出和退出码符合 CLI 约定。"""
 
     def run_cli(self, *argv: str) -> tuple[int, str]:
         stdout = io.StringIO()
@@ -108,7 +108,7 @@ class CliContractTest(unittest.TestCase):
         return env
 
     def test_deploy_identity_survives_cli_serialization(self):
-        """实验清单读取部署结果中的身份和预算，控制器身份单独保留。"""
+        """验证 deploy 的 JSON 输出保留商城和控制器各自的身份字段，以及实验所需的预算信息。"""
         self.mock_environment()
         identity = {
             "mode": "autoscaler", "version": "v1", "digest": "sha256:app",
@@ -132,7 +132,7 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual((payload["schemaVersion"], payload["command"], payload["ok"]), (1, "deploy", True))
 
     def test_scale_trigger_survives_cli_serialization(self):
-        """连续性实验从 stdout 顶层归档手动伸缩的触发消息和 Pod UID。"""
+        """验证 scale 的 JSON 输出在顶层保留触发信息和 Pod UID，供连续性实验归档。"""
         self.mock_environment()
         scale_result = {
             "service": "carts", "from": 1, "to": 2, "ready": 2, "pods": ["uid1", "uid2"],
@@ -150,7 +150,7 @@ class CliContractTest(unittest.TestCase):
         (root / "kustomization.yaml").write_text("namespace: query-only\n", encoding="utf-8")
         with (mock.patch("cli.services.runtime.ProjectSettings") as projects,
               mock.patch("cli.services.runtime.Cluster") as clients,
-              mock.patch("cli.services.guard.OperationLock") as lock,
+              mock.patch("cli.services.shared.guard.OperationLock") as lock,
               mock.patch.object(Path, "mkdir") as mkdir):
             settings = projects.return_value
             settings.overlay = root
@@ -177,9 +177,9 @@ class CliContractTest(unittest.TestCase):
         lock.assert_not_called()
 
     def test_commands_fail_runtime_without_cluster(self):
-        """无集群环境（配置加载必然失败）时命令以退出码 1 报 runtime 错。
+        """模拟配置加载失败，验证命令返回退出码 1 并报告 runtime 错误。
 
-        mock 掉 ProjectSettings 保证离线确定性：不依赖真实 kubeconfig 状态。
+        让 ProjectSettings 直接抛出异常，避免测试依赖本机的 kubeconfig。
         """
         cases = (
             ("deploy", "hpa"),
@@ -204,7 +204,7 @@ class CliContractTest(unittest.TestCase):
                     self.assertEqual(payload["error"]["message"], "kubeconfig missing (test)")
 
     def test_events_bad_since_is_usage_error(self):
-        """events --since 10d 稳定返回 exit 2 且不产生副作用（不构造 Session）。"""
+        """验证 events 将 --since 10d 视为用法错误，并返回退出码 2。"""
         code, stdout = self.run_cli("events", "--since", "10d")
         self.assertEqual(code, 2)
         payload = json.loads(stdout)
@@ -212,7 +212,7 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "usage")
 
     def test_observe_non_positive_duration_is_usage_error(self):
-        """observe --duration -1 稳定返回 exit 2，且不创建记录目录。"""
+        """验证 observe 在时长为负数时返回退出码 2，且不创建记录目录。"""
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "records"
             code, stdout = self.run_cli("observe", "--records-dir", str(target),
@@ -256,8 +256,40 @@ class CliContractTest(unittest.TestCase):
 
 
 class LayerImportsTest(unittest.TestCase):
+    def test_default_paths_still_resolve_from_course(self):
+        from cli.services.shared.settings import COURSE_ROOT, REPO_ROOT, SRC_ROOT, ProjectSettings
+
+        src = Path(__file__).resolve().parents[1]
+        self.assertEqual(SRC_ROOT, src)
+        self.assertEqual(COURSE_ROOT, src.parent)
+        self.assertEqual(REPO_ROOT, src.parent.parent)
+        self.assertEqual(ProjectSettings().config_path, src.parent / "deploy" / "index.json")
+
+    def test_deploy_commands_leave_driver_and_manifest_details_to_services(self):
+        root = Path(__file__).parent / "commands" / "deploy"
+        for path in root.glob("*.py"):
+            if path.name.startswith("test_"):
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                where = f"{path.name}:{getattr(node, 'lineno', 0)}"
+                if isinstance(node, (ast.ImportFrom, ast.Import)):
+                    for alias in node.names:
+                        name = (getattr(node, "module", "") or "") + "." + alias.name
+                        self.assertNotIn("rollout.modes", name, where)
+                        self.assertFalse(name.endswith(".render_raw"), where)
+                elif isinstance(node, ast.Attribute):
+                    self.assertNotIn(node.attr, ("_control_plane", "kind_load"), where)
+                    self.assertFalse(node.attr == "tools" and isinstance(node.value, ast.Attribute)
+                                     and node.value.attr == "control", where)
+                elif isinstance(node, ast.Compare) and path.name == "selfcheck.py":
+                    if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+                        for expr in node.comparators:
+                            self.assertFalse(isinstance(expr, ast.Attribute) and expr.attr == "stdout", where)
+                            self.assertFalse(isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+                                             and expr.func.id == "str", where)
+
     def test_import_direction_and_command_isolation(self):
-        """同时检查模块级与函数内的绝对、相对导入，允许业务层使用 Lib。"""
+        """检查服务层的依赖方向、命令组之间的隔离，以及命令是否只导入服务的公共接口。"""
         root = Path(__file__).parent
         for layer in ("commands", "services"):
             for path in (root / layer).rglob("*.py"):
@@ -277,6 +309,10 @@ class LayerImportsTest(unittest.TestCase):
                         if layer == "services":
                             self.assertFalse((name + ".").startswith(
                                 ("cli.commands.", "cli.output.", "cli.__main__.")), where)
+                            if package.startswith("cli.services.shared") and name.startswith("cli.services."):
+                                self.assertTrue(name.startswith("cli.services.shared.") or name in {
+                                    "cli.services.OWNER", "cli.services.ServiceError", "cli.services.require",
+                                }, where)
                         elif name.startswith("cli.services."):
                             self.assertNotIn("._", name, where)
                         elif name.startswith("cli.commands."):

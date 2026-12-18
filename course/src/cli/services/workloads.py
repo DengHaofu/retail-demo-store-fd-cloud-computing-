@@ -1,4 +1,4 @@
-"""业务工作负载的伸缩、停机和受控恢复。写入资格与证据记录由调用方提供。"""
+"""执行手动伸缩、停机和数据恢复。调用方提供检查操作锁和保存证据的回调。"""
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -10,10 +10,11 @@ from uuid import uuid4
 from lib.config import params_sha256
 from lib.kubernetes import Cluster
 
-from . import OWNER, require
+from . import OWNER, ScaleRejected, require
 from .manifests import Catalog
-from .settings import ProjectSettings
-from .state import read_control_mode, status_mode
+from .shared.resources import read_control_mode
+from .shared.settings import ProjectSettings
+from .state import INCOMPLETE_RESTORE_PHASES, status_mode
 
 
 ScaleResult = TypedDict("ScaleResult", {
@@ -32,6 +33,7 @@ class StopResult(TypedDict):
     nodesReady: dict
     namespaceRetained: bool
     clusterRetained: bool
+    state: dict
     controlReservation: dict
     checkedAt: str
 
@@ -46,7 +48,7 @@ class RestoreResult(TypedDict):
 
 @dataclass(frozen=True, kw_only=True)
 class RecoveryProbes:
-    """恢复时仅需这些购物链路操作，便于离线替换。"""
+    """提供数据恢复所需的回调，用于操作 DynamoDB 表、统计业务数据和计算商品目录指纹。"""
 
     dynamodb_table_name: Callable[[], str]
     ensure_dynamodb_table: Callable[[], object]
@@ -57,7 +59,7 @@ class RecoveryProbes:
 def scale_service(service: str, replicas: int, *, cluster: Cluster, settings: ProjectSettings,
                   catalog: Catalog, check_write: Callable[[], None], recorded: Mapping,
                   on_trigger: Callable[[dict], object]) -> ScaleResult:
-    """仅 fixed 下可写单个已登记服务。先记录触发再伸缩，拒绝非法参数及控制权冲突。"""
+    """在 fixed 模式下调整单个已登记服务的副本数。校验参数和控制权后，先记录触发信息再执行伸缩。"""
     check_write()
     namespace = catalog.namespace
     require(service in catalog.business_services, f"Service is not registered for scale: {service}")
@@ -65,7 +67,8 @@ def scale_service(service: str, replicas: int, *, cluster: Cluster, settings: Pr
             "replicas must be a non-negative integer")
     actual = read_control_mode(cluster, namespace, settings.control_ns, settings.controller, settings.targets)
     mode = status_mode(actual, recorded)
-    require(mode == "fixed", f"scale requires fixed mode without HPA or controller; current mode is {mode}")
+    if mode != "fixed":
+        raise ScaleRejected(f"scale requires fixed mode without HPA or controller; current mode is {mode}")
     require(not cluster.get("hpa", namespace=namespace)["items"], "HPA exists; scale is not allowed")
     require(not cluster.workload_pods("deployment", settings.controller, namespace=settings.control_ns),
             "autoscaler is running; scale is not allowed")
@@ -112,8 +115,12 @@ def _quiesce(cluster: Cluster, catalog: Catalog, stop_controllers: Callable[[], 
 
 def stop_workloads(*, cluster: Cluster, settings: ProjectSettings, catalog: Catalog,
                    check_write: Callable[[], None], stop_controllers: Callable[[], object],
-                   reserve_fixed: Callable[[], None]) -> StopResult:
-    """停控制方和全部负载并保留卷。若卷、节点、命名空间或停机状态异常则报告失败。"""
+                   reserve_fixed: Callable[[], None], read_state: Callable[[], dict],
+                   record_phase: Callable[..., object]) -> StopResult:
+    """停止自动伸缩和商城工作负载，保留数据卷并返回停机前的操作记录。
+
+    停机检查通过后将阶段记为 stopped。若数据恢复尚未完成，则保留原恢复阶段并更新停机时间。
+    """
     namespace = catalog.namespace
     _quiesce(cluster, catalog, stop_controllers, check_write)
     check_write()
@@ -142,9 +149,17 @@ def stop_workloads(*, cluster: Cluster, settings: ProjectSettings, catalog: Cata
             "desired": (obj.get("spec") or {}).get("replicas", 0),
             "ready": (obj.get("status") or {}).get("readyReplicas", 0),
         }
+    recorded = read_state().copy()
+    checked_at = datetime.now(timezone.utc).isoformat()
+    check_write()
+    if recorded.get("phase") in INCOMPLETE_RESTORE_PHASES:
+        record_phase(recorded["phase"], lastStopAt=checked_at)
+    else:
+        record_phase("stopped", mode="fixed", error=None, lastStopAt=checked_at)
     return {
         "passed": True,
         "action": "stop-retail-workloads",
+        "state": recorded,
         "namespace": namespace,
         "stoppedWorkloads": stopped,
         "activePods": len(active),
@@ -157,12 +172,12 @@ def stop_workloads(*, cluster: Cluster, settings: ProjectSettings, catalog: Cata
         "namespaceRetained": True,
         "clusterRetained": True,
         "controlReservation": {"replicas": reservation},
-        "checkedAt": datetime.now(timezone.utc).isoformat(),
+        "checkedAt": checked_at,
     }
 
 
 def _volume_bindings(cluster: Cluster, namespace: str, expected: set[str]) -> dict[str, tuple[str, str]]:
-    """只允许登记且仍由平台持有的绑定卷，拒绝同名但身份不同的卷。"""
+    """检查已登记 PVC 的归属和绑定关系，返回每个 PVC 的 UID 和对应的 PV 名称。"""
     claims = cluster.get("pvc", namespace=namespace)["items"]
     require({claim["metadata"]["name"] for claim in claims} == expected,
             "Unexpected PVC set; refusing destructive recovery")
@@ -252,7 +267,10 @@ def reset_business_data(*, cluster: Cluster, settings: ProjectSettings, catalog:
                         check_write: Callable[[], None], stop_controllers: Callable[[], object],
                         reserve_fixed: Callable[[], None], probes: RecoveryProbes, recorded: Mapping,
                         record_phase: Callable[..., object]) -> RestoreResult:
-    """清空登记卷并恢复 fixed。前置校验失败不清卷，恢复中失败保留原始异常和失败阶段。"""
+    """清空已登记卷中的业务数据，将商城恢复到 fixed 模式。
+
+    清理前再次核对卷绑定关系。恢复过程中若发生异常，尝试记录失败阶段并重新抛出原始异常。
+    """
     check_write()
     namespace = catalog.namespace
     probes.dynamodb_table_name()
@@ -280,7 +298,7 @@ def reset_business_data(*, cluster: Cluster, settings: ProjectSettings, catalog:
         require(probes.catalog_fingerprint() == fingerprint, "Fixed catalog changed")
         require(_volume_bindings(cluster, namespace, expected) == bindings, "Restore replaced PVC/PV")
 
-        # 仅缩放既有对象。没有实际重新部署时禁止用本地哈希替换已部署身份。
+        # 恢复流程只调整已有工作负载的副本数，因此只能沿用参数匹配的 fixed 部署摘要。
         hashes = {}
         if recorded.get("mode") == "fixed" and recorded.get("paramsSha256") == params_sha256(fixed):
             hashes = {key: recorded[key] for key in ("paramsSha256", "manifestSha256") if key in recorded}

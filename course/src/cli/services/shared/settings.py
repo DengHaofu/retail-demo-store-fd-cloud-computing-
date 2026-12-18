@@ -6,9 +6,9 @@ from pathlib import Path
 
 from lib.config import load, require_keys, require_mapping
 
-from . import require
+from .. import require
 
-COURSE_ROOT = Path(__file__).resolve().parents[3]
+COURSE_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = COURSE_ROOT / "src"
 REPO_ROOT = COURSE_ROOT.parent
 MODE_ALIASES = {"fixed": "fixed", "hpa": "hpa", "autoscaler": "autoscaler",

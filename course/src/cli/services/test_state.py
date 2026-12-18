@@ -1,26 +1,10 @@
-"""平台只读快照、预算和 Pod 就绪判定的离线测试。"""
+"""离线验证平台状态查询、部署身份匹配和资源预算。"""
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from cli.services import ServiceError, state
 from lib.kubernetes import Cluster
-
-
-def _pod(*conditions):
-    return {"metadata": {"name": "p"}, "status": {"conditions": list(conditions)}}
-
-
-class PodReadyTest(unittest.TestCase):
-    def test_ready_true(self):
-        self.assertTrue(state.pod_ready(_pod({"type": "Ready", "status": "True"})))
-
-    def test_ready_false(self):
-        self.assertFalse(state.pod_ready(_pod({"type": "Ready", "status": "False"})))
-
-    def test_no_conditions(self):
-        self.assertFalse(state.pod_ready({"metadata": {"name": "p"}, "status": {}}))
-        self.assertFalse(state.pod_ready({"metadata": {"name": "p"}}))
 
 
 class PlatformSnapshotTests(unittest.TestCase):
@@ -57,6 +41,21 @@ class PlatformSnapshotTests(unittest.TestCase):
         self.assertEqual(result["controlUsage"]["unavailable"], [{"namespace": "control", "error": "no metrics"}])
         self.cluster.apply.assert_not_called()
         self.cluster.scale.assert_not_called()
+
+    def test_only_matching_recorded_identity_can_be_published(self):
+        recorded = {"mode": "hpa", "version": "old-checkout", "digest": "stored",
+                    "paramsSha256": "p", "manifestSha256": "m", "phase": "ready"}
+        for mode in ("missing", "CONFLICT", "fixed", "switch-failed", "restore-failed"):
+            self.assertEqual(state.deployment_identity(mode, recorded), {})
+        self.assertEqual(state.deployment_identity("hpa", recorded),
+                         {"version": "old-checkout", "digest": "stored",
+                          "paramsSha256": "p", "manifestSha256": "m"})
+        self.assertEqual(state.deployment_identity("fixed", {}), {})
+
+    def test_deployment_failure_phase_is_preserved(self):
+        for phase in ('restoring', 'restore-failed', 'switch-failed'):
+            self.assertEqual(state.status_mode("fixed", {"phase": phase}), phase)
+            self.assertEqual(state.status_mode("hpa", {"phase": phase}), "hpa")
 
     def test_operation_phase_only_overrides_fixed_diagnostics(self):
         for phase in ("restoring", "restore-failed", "switch-failed"):

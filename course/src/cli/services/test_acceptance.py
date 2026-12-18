@@ -1,11 +1,11 @@
-"""用集群替身检查预算、共享状态和后端重启的验收边界。"""
+"""模拟集群和负载，验证平台验收的判断依据及异常时的清理和恢复流程。"""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from lib.kubernetes import Cluster, KubernetesError
 
-from . import ServiceError, acceptance
+from . import ControllerUnavailable, ServiceError, acceptance
 
 
 class BudgetProbeTest(unittest.TestCase):
@@ -146,6 +146,142 @@ class WorkloadProbeTest(unittest.TestCase):
         row = acceptance.hpa_snapshot(cluster, "shop", "carts")
         self.assertEqual((row["desired"], row["actual"], row["ready"], row["hpa"]), (1, 0, 0, None))
         self.assertEqual(row["pods"], [{"uid": "p", "phase": "Pending", "conditions": []}])
+
+
+class HpaTest(unittest.TestCase):
+    def setUp(self):
+        self.tools = SimpleNamespace(cluster=Mock(spec=Cluster), namespace="shop", check_lease=Mock(), save=Mock())
+        self.tools.cluster.base_args.return_value = ["kubectl"]
+        self.tools.cluster.wait_for.side_effect = lambda label, predicate, **kw: self.assertTrue(predicate())
+        self.settings = Mock()
+        self.settings.params.return_value = {"replicas": {"carts": 1}, "minReplicas": 1}
+        self.switch = Mock()
+        self.seed = self.enterContext(patch("cli.services.probes.seed", return_value={"customer": "c"}))
+        self.rows = [{"ready": n, "actual": n, "desired": n} for n in (1, 2, 1)]
+        self.enterContext(patch.object(acceptance, "hpa_snapshot", side_effect=self.rows))
+        self.outputs = {"carts-b0": 'log\n{"completed": 1}', "carts-b1": '{"completed": 2}'}
+        self.sleep = Mock()
+
+    def load(self, label, args, tick):
+        self.assertIn("http://carts/carts/c/items", args[-1])
+        tick()
+        return 0, self.outputs[label]
+
+    def verify(self):
+        return acceptance.verify_hpa(
+            self.tools, self.settings, "carts", metrics_available=lambda: True, switch=self.switch,
+            script="script", run_load=self.load, sleep=self.sleep,
+        )
+
+    def test_complete_hpa_timeline_and_cleanup(self):
+        result = self.verify()
+        self.assertEqual(result["maxReady"], 2)
+        self.assertEqual(result["hpaLoad"], {"completed": 2})
+        self.assertEqual([row["phase"] for row in result["timeline"]], ["B0", "B1-load", "B1-idle"])
+        self.assertEqual(self.switch.call_args_list, [call("hpa"), call("fixed")])
+
+    def test_no_baseline_requests_prevents_switch(self):
+        self.outputs["carts-b0"] = '{"completed": 0}'
+        with self.assertRaises(ServiceError):
+            self.verify()
+        self.switch.assert_not_called()
+
+    def test_bad_b1_output_still_restores_fixed(self):
+        self.outputs["carts-b1"] = "not JSON"
+        with self.assertRaises(ServiceError):
+            self.verify()
+        self.assertEqual(self.switch.call_args_list, [call("hpa"), call("fixed")])
+
+    def test_no_expansion_fails_before_downscale(self):
+        self.rows[1]["ready"] = 1
+        with self.assertRaisesRegex(ServiceError, "expansion"):
+            self.verify()
+        self.tools.cluster.wait_for.assert_not_called()
+        self.assertEqual(self.switch.call_args_list, [call("hpa"), call("fixed")])
+
+    def test_downscale_timeout_preserves_original_failure(self):
+        self.tools.cluster.wait_for.side_effect = TimeoutError("no downscale")
+        with self.assertRaisesRegex(TimeoutError, "no downscale"):
+            self.verify()
+        self.assertEqual(self.switch.call_args_list, [call("hpa"), call("fixed")])
+
+    def test_lost_lease_stops_writes(self):
+        self.switch.side_effect = lambda mode: setattr(self.tools.check_lease, "side_effect", ServiceError("lost"))
+        with self.assertRaisesRegex(ServiceError, "lost"):
+            self.verify()
+        self.switch.assert_called_once_with("hpa")
+
+
+class AcceptanceTests(unittest.TestCase):
+    def test_persistence_stops_after_lost_order(self):
+        tools = SimpleNamespace(cluster=Mock(spec=Cluster), namespace="shop", check_lease=Mock())
+        with (patch("cli.services.probes.seed", return_value={"customer": "c"}),
+              patch("cli.services.probes.smoke", return_value={"createdOrderId": "order"}),
+              patch("cli.services.probes.assert_seed"),
+              patch("cli.services.probes.order_ids", side_effect=[{"order"}, set()]),
+              patch.object(acceptance, "restart_backend") as restart,
+              self.assertRaisesRegex(ServiceError, "Orders lost")):
+            acceptance.verify_persistence(tools, [{"workload": "db"}, {"workload": "redis"}], sleep=Mock())
+        restart.assert_called_once()
+
+    def test_failed_ownership_probe_still_restores_fixed(self):
+        cluster, switch = Mock(spec=Cluster), Mock()
+        cluster.get.return_value = {"items": [{"metadata": {"uid": "hpa"}}]}
+        with self.assertRaisesRegex(ServiceError, "Concurrent"):
+            acceptance.verify_ownership(
+                cluster, "shop", switch=switch, reject_missing=Mock(side_effect=ControllerUnavailable("missing")),
+                compete=lambda: False, live_mode=lambda: "hpa", check_write=Mock(),
+            )
+        self.assertEqual(switch.call_args_list, [call("fixed"), call("fixed"), call("hpa"), call("hpa"), call("fixed")])
+
+    def test_restart_keeps_stop_failure_if_recovery_also_fails(self):
+        tools = SimpleNamespace(check_lease=Mock())
+        settings = Mock(cluster_config={"cluster": {"name": "lab"}, "nodes": [{"name": "node"}]})
+        docker = Mock(side_effect=['[{"Config":{"Labels":{"io.x-k8s.kind.cluster":"lab"}}}]',
+                                   ServiceError("stop failed"), ServiceError("start failed")])
+        with (patch.object(acceptance, "_restart_snapshot"),
+              self.assertRaisesRegex(ServiceError, "stop failed") as failure):
+            acceptance.verify_restart(tools, settings, Mock(), docker=docker,
+                                      validate_cluster=Mock(), metrics_available=Mock())
+        self.assertEqual([item.args[0] for item in docker.call_args_list], ["inspect", "stop", "start"])
+        self.assertIn("start failed", " ".join(failure.exception.__notes__))
+
+    def test_restart_detects_replaced_volume(self):
+        cluster = Mock(spec=Cluster)
+        cluster.get.side_effect = [{"items": [{"metadata": {"uid": uid}}]} for uid in ("one", "two")]
+        tools = SimpleNamespace(cluster=cluster, namespace="shop", check_lease=Mock())
+        settings = Mock(cluster_config={"cluster": {"name": "lab"}, "nodes": [{"name": "node"}]},
+                        control_plane={"reservationDeployment": "reserve"})
+        catalog = SimpleNamespace(restore_volumes=[], business_services=[])
+        docker = Mock(return_value='[{"Config":{"Labels":{"io.x-k8s.kind.cluster":"lab"}}}]')
+        with (patch("cli.services.probes.catalog_fingerprint", return_value="products"),
+              patch("cli.services.probes.data_counts", return_value={}),
+              self.assertRaisesRegex(ServiceError, "PVC")):
+            acceptance.verify_restart(tools, settings, catalog, docker=docker,
+                                      validate_cluster=Mock(), metrics_available=Mock())
+        self.assertEqual([item.args[0] for item in docker.call_args_list], ["inspect", "stop", "start"])
+
+    def test_desktop_restart_starts_only_configured_nodes_and_preserves_snapshot(self):
+        cluster = Mock(spec=Cluster)
+        cluster.get.return_value = {"items": [{"metadata": {"uid": "pvc"}}]}
+        tools = SimpleNamespace(cluster=cluster, namespace="shop")
+        settings = Mock(cluster_config={"cluster": {"name": "lab"}, "nodes": [{"name": "cp"}, {"name": "w"}]},
+                        control_plane={"reservationDeployment": "reserve"})
+        catalog = SimpleNamespace(restore_volumes=[], business_services=[])
+        docker = Mock(return_value="cp running\nw exited\nother exited\n")
+        before = {"fixture": {"customer": "c"}, "shoppingOrderId": "id", "fingerprint": "products",
+                  "counts": {"orders": 1}, "pvc": {"pvc"}}
+        with (patch("cli.services.probes.catalog_fingerprint", return_value="products"),
+              patch("cli.services.probes.data_counts", return_value={"orders": 1}),
+              patch("cli.services.probes.assert_seed") as verify_seed):
+            result = acceptance.verify_desktop_restart(
+                tools, settings, catalog, before, run=Mock(), docker=docker, validate_cluster=Mock(),
+                metrics_available=Mock(), correct_budget=lambda: "log\ncorrected\n",
+            )
+        docker.assert_called_with("start", "w", timeout=120)
+        self.assertEqual(result["budgetCorrection"], "corrected")
+        self.assertEqual(result["pvcUids"], ["pvc"])
+        verify_seed.assert_called_once_with(tools, before["fixture"])
 
 
 if __name__ == "__main__":

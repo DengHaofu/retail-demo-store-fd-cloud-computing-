@@ -1,4 +1,4 @@
-"""DeployContext 使用共享 Session，并保留部署证据与锁的离线验证。"""
+"""验证部署命令如何复用会话、管理操作锁和保存证据。"""
 import copy
 import json
 import tempfile
@@ -6,13 +6,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cli.services import OWNER, images, rollout
-from cli.services.settings import ProjectSettings
+from cli.services import OWNER, images, probes, state
+from cli.services.rollout import execution
+from cli.services.shared.settings import ProjectSettings
 from cli.services.test_manifest import catalog_items, workload
 from lib.config import ConfigError
 from lib.kubernetes import Cluster
 
-from . import DeployContext, DeploymentError, deploy, probes, status
+from . import DeployContext, DeploymentError, deploy, status
 
 
 class DeployContextTest(unittest.TestCase):
@@ -24,7 +25,7 @@ class DeployContextTest(unittest.TestCase):
         settings.cluster_config["workspace"]["stateDir"] = str(self.root)
         settings.kubeconfig_path.parent.mkdir()
         settings.kubeconfig_path.touch()
-        settings.retail["overlay"] = str(self.root)  # 无轻量 namespace，部署必须从渲染结果派生。
+        settings.retail["overlay"] = str(self.root)  # 临时目录没有命名空间配置，部署命令必须从渲染结果中读取命名空间。
         self.settings = settings
         self.projects = self.enterContext(patch("cli.services.runtime.ProjectSettings", return_value=settings))
         self.clients = self.enterContext(patch("cli.services.runtime.Cluster", wraps=Cluster))
@@ -48,7 +49,7 @@ class DeployContextTest(unittest.TestCase):
         self.assertEqual(env.business_services, ["catalog"])
         self.projects.assert_called_once_with(self.settings.config_path)
         self.clients.assert_called_once()
-        self.assertEqual(self.run_tool.call_count, 2)  # kustomize + 客户端 dry-run
+        self.assertEqual(self.run_tool.call_count, 2)  # 分别调用 kubectl 渲染清单和执行客户端试运行。
         self.assertEqual(len(list(env.evidence.glob("*-kubectl.log"))), 2)
 
     def test_invalid_render_is_reported_with_evidence(self):
@@ -60,11 +61,24 @@ class DeployContextTest(unittest.TestCase):
         self.assertFalse(failure["passed"])
         self.assertEqual(failure["error"], str(caught.exception))
 
+    def test_lease_conflict_has_machine_readable_evidence_without_changing_error(self):
+        from cli.services.shared import guard
+
+        self.run_tool.return_value = Mock(returncode=0, stderr="", stdout=json.dumps({
+            "kind": "List", "items": catalog_items()}))
+        with (patch("cli.services.shared.guard.OperationLock.acquire", side_effect=guard.LeaseBusy("occupied")),
+              patch("cli.services.images.check_image_store"),
+              self.assertRaisesRegex(guard.LeaseBusy, "occupied") as caught):
+            deploy.run()
+        folder = self.root / caught.exception.evidence
+        self.assertEqual(json.loads((folder / "lease-busy.json").read_text())["reason"], "lease_busy")
+        self.assertEqual(json.loads((folder / "result.json").read_text())["error"], "occupied")
+
     def test_mutation_acquires_lease_and_saves_state_through_session(self):
         self.run_tool.return_value = Mock(returncode=0, stderr="", stdout=json.dumps({
             "kind": "List", "items": catalog_items()}))
         env = DeployContext("deploy")
-        with (patch("cli.services.guard.OperationLock") as lock,
+        with (patch("cli.services.shared.guard.OperationLock") as lock,
               patch.object(env.session.cluster, "get_optional", return_value=None),
               patch.object(env.session.cluster, "apply") as apply):
             with env.mutation():
@@ -75,8 +89,27 @@ class DeployContextTest(unittest.TestCase):
         self.assertEqual(json.loads(obj["data"]["state"]), state)
         self.assertEqual(state["phase"], "switching")
 
+    def test_missing_controller_rejection_does_not_mutate_session_or_cluster(self):
+        from cli.services import ControllerUnavailable, rollout
+
+        env = DeployContext("status")
+        cluster = env.session.cluster = Mock(spec=Cluster)
+        cluster.render_kustomize.return_value = catalog_items()
+        before = copy.deepcopy(env.settings.control_plane)
+        with (patch.object(rollout, "read_current", return_value=rollout.Current("hpa", {})),
+              patch("cli.services.images.prepare.locked_images") as locked,
+              patch.object(rollout, "apply_deployment") as apply,
+              self.assertRaises(ControllerUnavailable)):
+            deploy.switch(env, "autoscaler", controller_available=False)
+        self.assertEqual(env.settings.control_plane, before)
+        locked.assert_not_called()
+        apply.assert_not_called()
+        cluster.apply.assert_not_called()
+        cluster.scale.assert_not_called()
+        self.run_tool.assert_not_called()
+
     def test_install_switch_and_reuse_through_one_session(self):
-        """使用真实参数、清单、计划与模式驱动，通过内存集群检查交接和复用。"""
+        """在模拟集群上运行部署计划和模式驱动，验证同一会话内的安装、切换和复用。"""
         env = DeployContext("deploy")
         cluster = env.session.cluster = Mock(spec=Cluster, operation_timeout_seconds=0)
         items = catalog_items() + [workload("Deployment", "carts", "service")]
@@ -117,11 +150,11 @@ class DeployContextTest(unittest.TestCase):
                                 "pullRef": img["image"].rsplit(":", 1)[0] + "@sha256:" + "a" * 64,
                                 "localRef": img["image"] + "-locked"} for img in env.container_images]}
         nodes = [{"metadata": {"name": "worker"}, "status": {"allocatable": {"cpu": "8", "memory": "8Gi"}}}]
-        with (patch("cli.services.guard.OperationLock"), patch.object(env, "validate_cluster", return_value=nodes),
+        with (patch("cli.services.shared.guard.OperationLock"), patch.object(env, "validate_cluster", return_value=nodes),
               patch.object(images, "prepare_images", return_value=prepared),
               patch.object(images, "verify_running_images"), patch.object(probes, "ensure_dynamodb_table"),
-              patch.object(rollout, "setup_lab"), patch.object(rollout, "set_reservation"),
-              patch.object(status, "snapshot", side_effect=lambda _: {"recordedState": env.state()}),
+              patch.object(execution, "setup_lab"), patch.object(execution, "set_reservation"),
+              patch.object(state, "diagnostic_snapshot", side_effect=lambda *_: {"recordedState": env.state()}),
               patch.object(status, "budget_snapshot", return_value={})):
             fixed = deploy._run(env, mode="fixed", smoke=False)
             self.assertEqual(fixed["verification"]["mode"], "fixed")

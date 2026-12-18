@@ -1,4 +1,4 @@
-"""实验台准备的离线契约。"""
+"""离线验证 Metrics Server 的镜像摘要和部署清单。"""
 import json
 import unittest
 from pathlib import Path
@@ -10,7 +10,7 @@ from .lab import setup_lab
 
 
 class SetupLabTests(unittest.TestCase):
-    @patch('cli.services.images.sha256_file', return_value='locked')
+    @patch('cli.services.images.prepare.sha256_file', return_value='locked')
     def test_metrics_rejects_another_digest_in_same_repository(self, _hash):
         env = MagicMock()
         env.metrics_config = {'manifest': 'metrics.yaml', 'manifestSha256': 'locked',
@@ -43,7 +43,7 @@ class SetupLabTests(unittest.TestCase):
         env.tools = env
         env.cluster.render_manifest.return_value = [deployment]
         env.cluster.get_optional.return_value = None
-        with patch('cli.services.images.sha256_file', return_value='locked'), \
+        with patch('cli.services.images.prepare.sha256_file', return_value='locked'), \
              patch('cli.services.rollout.lab.setup_b2_contract'):
             setup_lab(env)
         env.cluster.render_manifest.assert_called_once_with(Path('metrics.yaml'))

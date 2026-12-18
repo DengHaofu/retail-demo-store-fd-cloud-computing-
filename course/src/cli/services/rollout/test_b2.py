@@ -1,13 +1,13 @@
-"""Offline contract tests for the integration between the platform and T03."""
+"""离线验证平台与 B2 控制器之间的配置、镜像、权限和资源预算约定。"""
 import json
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from cli.services.settings import ProjectSettings
+from cli.services.shared.settings import ProjectSettings
 from lib.config import ConfigError, sha256_bytes
 
 from cli.services import ServiceError as DeploymentError, state
-from cli.services.manifests import render_manifest
+from cli.services.manifests import controller_config, render_manifest
 from .modes import autoscaler
 
 
@@ -36,7 +36,7 @@ class ConfigTests(unittest.TestCase):
             params = self.settings.params("autoscaler")
             change(params)
             with self.assertRaises((DeploymentError, ConfigError)):
-                autoscaler.runtime_config(self.env, params)
+                controller_config(self.env, params)
 
     def identity(self, digest="image", label="a"):
         container = {"name": "autoscaler", "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http"}},
@@ -60,6 +60,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(identity["controllerConfigSha256"], sha256_bytes(text.encode()))
         self.assertEqual(container["resources"]["requests"], self.env.control_plane["controlRequests"])
         return identity
+
+    def test_render_delegates_exact_config_and_image_to_images(self):
+        with patch("cli.services.images.validate_controller_config") as validate:
+            self.identity()
+            bundle = self.env.b2
+            validate.assert_called_once_with(self.env.tools, bundle.image, bundle.objects[0]["data"]["config.json"])
+            self.env.tools.docker_run.assert_not_called()
+
+    def test_missing_controller_fails_with_delivery_message(self):
+        self.env.control_plane = {**self.env.control_plane, "controller": None}
+        with self.assertRaisesRegex(DeploymentError, "not been delivered"):
+            self.identity()
+        self.env.cluster.render_manifest.assert_not_called()
 
     def test_separate_controller_identity(self):
         original = self.identity()

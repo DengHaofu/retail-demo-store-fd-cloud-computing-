@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from . import events as event_rules
+from .shared import events as event_rules
 from . import sampling
 
 

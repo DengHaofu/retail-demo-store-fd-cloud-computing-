@@ -1,4 +1,4 @@
-"""商城应用层探针：真实 Service 调用、DynamoDB、订单与数据计数。"""
+"""通过商城接口和后端存储读写测试数据，供购物流程、共享状态和持久性检查使用。"""
 from __future__ import annotations
 
 import hashlib
@@ -39,7 +39,7 @@ HTTP_EXECUTOR = """const http=require('http');const x=JSON.parse(process.argv[1]
 
 def service_http(tools: ProbeTools, url: str, method: str = "GET", body=None, headers=None,
                  executor: str = DEFAULT_EXECUTOR):
-    """从固定 Checkout Pod 经 Service 名称发起真实请求；定向 Pod 读取只用于共享状态核验。"""
+    """从指定 Pod 或 Deployment 的就绪副本发出 HTTP 请求，默认使用 Checkout 服务的副本。"""
     if executor.startswith("deployment/"):
         candidates = [pod for pod in tools.cluster.workload_pods(
             "deployment", executor.split("/", 1)[1], namespace=tools.namespace)
@@ -70,7 +70,7 @@ def catalog_fingerprint(tools: ProbeTools) -> str:
 
 
 def dynamodb(tools: ProbeTools, action: str, body: dict):
-    """通过端口转发访问 DynamoDB Local，签名与表名由平台维护。"""
+    """为请求签名，通过端口转发访问 DynamoDB Local。"""
     with tools.forward("service/carts-dynamodb", 8000) as base:
         now = utc_now()
         date, stamp = now.strftime("%Y%m%d"), now.strftime("%Y%m%dT%H%M%SZ")
@@ -142,7 +142,7 @@ def order_ids(tools: ProbeTools) -> set[str]:
 
 
 def data_counts(tools: ProbeTools) -> dict[str, int]:
-    """只读统计订单、购物车条目和结算缓存键，保留恢复前后的核对口径。"""
+    """统计订单数、购物车条目数和结算缓存键数，供恢复前后比对。"""
     count = 0
     body = {"TableName": dynamodb_table_name(tools), "Select": "COUNT", "ConsistentRead": True}
     while True:
@@ -156,7 +156,7 @@ def data_counts(tools: ProbeTools) -> dict[str, int]:
 
 
 def seed(tools: ProbeTools) -> dict:
-    """种入一组跨副本共享状态 fixture；返回可重复比对的快照。"""
+    """为测试用户写入购物车和结算数据，返回快照供后续核对。"""
     customer = "t01-" + uuid4().hex
     product = service_http(tools, "http://catalog/catalog/products")[0]
     service_http(tools, f"http://carts/carts/{customer}/items", "POST",
@@ -204,17 +204,32 @@ def metrics_count(tools: ProbeTools, pod: dict, service: str) -> tuple[float, st
 
 
 def burst(tools: ProbeTools, url: str, count: int = 100) -> dict:
-    script = ("const h=require('http');let n=0,ok=0,errors=0;function next(){if(n++>=100){if(ok+errors===100)"
-              "console.log(JSON.stringify({ok,errors}));return}h.get(process.argv[1],{agent:false},r=>{r.resume();"
-              "r.on('end',()=>{if(r.statusCode===200)ok++;else errors++;next()})}).on('error',()=>{errors++;next()})}"
-              "for(let i=0;i<8;i++)next();")
-    result = json.loads(tools.cluster.exec(tools.namespace, DEFAULT_EXECUTOR, ["node", "-e", script, url]))
+    require(type(count) is int and count > 0, "burst count must be a positive integer")
+    script = """
+    const http = require('http'), count = Number(process.argv[2]);
+    let issued = 0, ok = 0, errors = 0;
+    function next() {
+      if (issued >= count) return;
+      issued++;
+      function done(success) {
+        if (success) ok++; else errors++;
+        if (ok + errors === count) console.log(JSON.stringify({ok, errors}));
+        else next();
+      }
+      http.get(process.argv[1], {agent:false}, response => {
+        response.resume();
+        response.on('end', () => done(response.statusCode === 200));
+      }).on('error', () => done(false));
+    }
+    for (let i = 0; i < Math.min(8, count); i++) next();
+    """
+    result = json.loads(tools.cluster.exec(tools.namespace, DEFAULT_EXECUTOR, ["node", "-e", script, url, str(count)]))
     require(result["ok"] == count and result["errors"] == 0, "Service burst had failures")
     return result
 
 
 def smoke(tools: ProbeTools) -> dict:
-    """一次 UI 购物流程，核对 PostgreSQL 订单确实新增。"""
+    """通过商城 UI 完成一次购物，检查确认页上的订单号是否与 PostgreSQL 中新增的订单一致。"""
     before = order_ids(tools)
     jar = CookieJar()
     opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(jar))

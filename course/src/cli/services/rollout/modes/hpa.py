@@ -3,54 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from cli.services import require
+from cli.services import OWNER, require
+from cli.services.manifests import hpa_objects, hpa_params
 from . import Control, assert_only_owner, metrics_available
 
 
-def _params(control: Control) -> Mapping[str, object]:
-    params = control.params("hpa")
-    for key in ("minReplicas", "maxReplicas", "cpuUtilization",
-                "scaleUpPeriodSeconds", "scaleDownWindowSeconds", "scaleDownPeriodSeconds"):
-        value = params.get(key)
-        require(isinstance(value, int) and not isinstance(value, bool) and value > 0,
-                f"hpa: {key} must be a positive integer")
-    require(params["minReplicas"] <= params["maxReplicas"], "hpa: minReplicas must not exceed maxReplicas")
-    require(params["cpuUtilization"] <= 100, "hpa: cpuUtilization must not exceed 100")
-    return params
-
-
-def objects(control: Control) -> list[dict]:
-    params = _params(control)
-    return [{
-        "apiVersion": "autoscaling/v2",
-        "kind": "HorizontalPodAutoscaler",
-        "metadata": {"name": name + "-cpu", "namespace": control.namespace,
-                     "labels": {"course.retail/managed-by": "environment"}},
-        "spec": {
-            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
-            "minReplicas": params["minReplicas"],
-            "maxReplicas": params["maxReplicas"],
-            "metrics": [{
-                "type": "Resource",
-                "resource": {"name": "cpu", "target": {"type": "Utilization",
-                                                       "averageUtilization": params["cpuUtilization"]}},
-            }],
-            "behavior": {
-                "scaleUp": {"stabilizationWindowSeconds": 0, "selectPolicy": "Max",
-                            "policies": [{"type": "Pods", "value": 1,
-                                          "periodSeconds": params["scaleUpPeriodSeconds"]}]},
-                "scaleDown": {"stabilizationWindowSeconds": params["scaleDownWindowSeconds"],
-                              "selectPolicy": "Min",
-                              "policies": [{"type": "Pods", "value": 1,
-                                            "periodSeconds": params["scaleDownPeriodSeconds"]}]},
-            },
-        },
-    } for name in control.targets]
-
-
 def check(control: Control) -> Mapping[str, object]:
-    """HPA 需要可用的 Metrics API；不通过时保留当前模式。"""
-    params = _params(control)
+    """检查 Metrics API 和目标 Pod 的指标，指标不可用时中止切换。"""
+    params = hpa_params(control)
     require(metrics_available(control), "Metrics unavailable; preserving current mode")
     return {"passed": True, "mode": "hpa", "params": params}
 
@@ -76,12 +36,26 @@ def start(control: Control) -> Mapping[str, object]:
     return assert_only_owner(control, "hpa")
 
 
+def verify(control: Control) -> None:
+    """核对每个已登记目标的 HPA 归属和实际参数。"""
+    expected = {item["metadata"]["name"]: item["spec"] for item in (control.hpas or hpa_objects(control))}
+    items = control.cluster.get("hpa", namespace=control.namespace)["items"]
+    require({item["metadata"]["name"] for item in items} == set(expected), "HPA set mismatch")
+    for item in items:
+        require(OWNER.items() <= item["metadata"].get("labels", {}).items(), "Unowned HPA")
+        spec = expected[item["metadata"]["name"]]
+        require(all(item["spec"].get(key) == spec[key]
+                    for key in ("scaleTargetRef", "minReplicas", "maxReplicas", "metrics", "behavior")),
+                "HPA configuration drift")
+
+
 def stop(control: Control) -> Mapping[str, object]:
     control.check_lease()
     items = control.cluster.get("hpa", namespace=control.namespace)["items"]
+    require(all(OWNER.items() <= item["metadata"].get("labels", {}).items()
+                and item["spec"]["scaleTargetRef"]["name"] in control.targets for item in items),
+            "Unowned or unexpected HPA")
     for item in items:
-        require(item["metadata"].get("labels", {}).get("course.retail/managed-by") == "environment",
-                "Unowned HPA")
         control.check_lease()
         control.cluster.delete("hpa", item["metadata"]["name"], namespace=control.namespace)
     require(not control.cluster.get("hpa", namespace=control.namespace)["items"], "HPA deletion not confirmed")
@@ -90,7 +64,7 @@ def stop(control: Control) -> Mapping[str, object]:
 
 def status(control: Control) -> Mapping[str, object]:
     items = control.cluster.get("hpa", namespace=control.namespace)["items"]
-    return {"mode": "hpa", "params": _params(control), "hpas": [{
+    return {"mode": "hpa", "params": hpa_params(control), "hpas": [{
         "name": item["metadata"]["name"],
         "target": item["spec"]["scaleTargetRef"]["name"],
         "desired": item.get("status", {}).get("desiredReplicas"),

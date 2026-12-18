@@ -10,9 +10,9 @@ from lib import metrics
 from lib.kubernetes import KubernetesError
 from lib.storage import iter_jsonl
 
-from .events import normalize_k8s_event, parse_since
+from .shared.events import normalize_k8s_event, parse_since
 from .runtime import DEFAULT_EXECUTOR, Session, utc_now
-from .state import pod_ready
+from .shared.resources import pod_ready
 
 
 class ServicesView(TypedDict):
