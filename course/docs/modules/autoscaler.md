@@ -15,6 +15,10 @@
 | [adapters](../../src/autoscaler/adapters/) | 通过 `lib.kubernetes.incluster` 访问集群 API，通过 `lib.metrics` 获取各服务的计数器名并汇总逐 Pod 业务请求 |
 | [api](../../src/autoscaler/api/) | 只读快照接口 `/healthz`、`/readyz`、`/status` 和 `/metrics` |
 
+### 决策核心
+
+从 [core.decision.decide](../../src/autoscaler/core/decision.py) 进入。调用方可传原始策略或已由 [policy.py](../../src/autoscaler/core/policy.py) 校验的 `Policy`。[demand.py](../../src/autoscaler/core/demand.py) 逐服务计算候选副本数、稳定窗口和保护下限。[budget.py](../../src/autoscaler/core/budget.py) 先分配总预算，再按当前可用资源限制立即扩容的数量。`decide` 汇总为 `DecisionResult`，其中 `changes` 只包含需要写入的服务，`history` 交给下一轮复用。
+
 ## 一个决策周期
 
 1. 读取节点、配额、Pod 和 Deployment 的实际资源视图。资源读取失败时跳过本轮写入。用每个 Pod 的业务计数差分计算 QPS，按服务汇总 CPU 用量。有运行中 Pod 缺少 CPU 采样时间或容器用量时，该服务 CPU 信号无效。
