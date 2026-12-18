@@ -37,7 +37,7 @@ A—D 是分工角色，不代表已指定具体成员。T05 由 D 统一运行�
 | 角色 | 主责 | 配套交付 |
 | --- | --- | --- |
 | A | T01 平台与集成；`cli/commands/deploy/`（部署、模式、恢复、自检、`scale`）、`lib/kubernetes/`、`lib/config/`、`course/deploy/` 资产、集群 skill | 搭建本地集群，提供策略切换与环境恢复入口，支持 D 部署和排错 |
-| B | T02 观测与压测；`cli/commands/query/`、`cli/commands/observe/`、`cli/commands/load/`、`cli/services/{events,records}.py`、`lib/metrics/`、`lib/storage/` | 开发参数化负载与采集/导出工具，交给 D 统一使用；CLI 只处理单次 run（记录目录由调用方指定），控制器决策由 observe 归一呈现为 events 的 decision 记录 |
+| B | T02 观测与压测；`cli/commands/query/`、`cli/commands/observe/`、`cli/commands/load/`、`cli/services/{shared/events,records}.py`、`lib/metrics/`、`lib/storage/` | 开发参数化负载与采集/导出工具，交给 D 统一使用；CLI 只处理单次 run（记录目录由调用方指定），控制器决策由 observe 归一呈现为 events 的 decision 记录 |
 | C | T03 容量策略；`autoscaler/`（core / ports / controller / adapters / api） | 制定 S0 标定方法、分析容量结果，交付 B2（`autoscaler`）规则、实现、启停接口和日志 |
 | D | T04 单服务连续性验证、T05 统一采集整理、最终演示；`experiments/`（batch / manifest / continuity / analysis），并统一执行实验 | 在统一集群运行标定与正式实验、采集数据并整理图表，完成连续性分析与最终演示 |
 

@@ -1,7 +1,7 @@
-"""cli.services.events 的离线测试：时段解析、k8s 事件归一、Pod 生命周期迁移与控制器决策解析。"""
+"""离线验证时段解析、Kubernetes 事件转换、Pod 状态变化和控制器决策解析。"""
 import unittest
 
-from cli.services import events
+from . import events
 
 
 def _k8s_event(reason, kind="Pod", name="catalog-abc-123", uid="u1",

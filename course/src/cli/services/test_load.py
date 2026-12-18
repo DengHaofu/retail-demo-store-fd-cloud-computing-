@@ -1,4 +1,4 @@
-"""cli.load 的离线测试：计划解析、窗口切分、逐秒速率与核对逻辑。"""
+"""离线验证压测计划解析、窗口划分、逐秒请求量分配和记录核验。"""
 import json
 import tempfile
 import unittest
@@ -56,7 +56,7 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(len(result), 4)
         self.assertEqual(result[0]["phase"], "baseline")
         self.assertAlmostEqual(result[0]["targetArrivals"], 15.0)
-        # ramp 1→3 rps 跨 30s：总量 = 平均 2 rps * 30s = 60
+        # 请求速率在 30 秒内从 1 次/秒升至 3 次/秒，平均每秒 2 次，共 60 次。
         total = sum(w["targetArrivals"] for w in result if w["phase"] == "ramp")
         self.assertAlmostEqual(total, 60.0)
 
@@ -76,7 +76,7 @@ class WindowsTest(unittest.TestCase):
 class VerifyTest(unittest.TestCase):
     def _window(self, index, issued, results, unissued=0, valid=True, phase="p",
                 completed=None):
-        # completed = 收到响应的流程数（success+http4xx+http5xx），缺省按新口径推导
+        # completed 只统计收到响应的请求，默认取 success、http4xx 和 http5xx 之和。
         if completed is None:
             completed = sum(int(results.get(key, 0))
                             for key in ("success", "http4xx", "http5xx"))
@@ -94,7 +94,7 @@ class VerifyTest(unittest.TestCase):
             records = Path(tmp)
             results = {"success": 8, "http4xx": 1, "http5xx": 1, "timeout": 2, "connectError": 0}
             append_jsonl(records / "load.jsonl", self._window(0, 12, results))
-            outcome = load._verify_records(records_dir=records)
+            outcome = load._verify_records(records_dir=records, executed=1)
             self.assertTrue(outcome["consistent"])
             self.assertEqual(outcome["totals"]["success"], 8)
             self.assertEqual(outcome["totals"]["completed"], 10)
@@ -105,17 +105,17 @@ class VerifyTest(unittest.TestCase):
             records = Path(tmp)
             results = {"success": 5, "http4xx": 0, "http5xx": 0, "timeout": 0, "connectError": 0}
             append_jsonl(records / "load.jsonl", self._window(0, 10, results))
-            outcome = load._verify_records(records_dir=records)
+            outcome = load._verify_records(records_dir=records, executed=1)
             self.assertFalse(outcome["consistent"])
             self.assertTrue(any("classified" in p for p in outcome["problems"]))
 
     def test_completed_mismatch_is_reported(self):
-        """旧口径记录（completed==issued，含 timeout）应被核对出来。"""
+        """旧记录把超时请求也计入 completed，核验时应报告计数不一致。"""
         with tempfile.TemporaryDirectory() as tmp:
             records = Path(tmp)
             results = {"success": 8, "http4xx": 1, "http5xx": 1, "timeout": 2, "connectError": 0}
             append_jsonl(records / "load.jsonl", self._window(0, 12, results, completed=12))
-            outcome = load._verify_records(records_dir=records)
+            outcome = load._verify_records(records_dir=records, executed=1)
             self.assertFalse(outcome["consistent"])
             self.assertTrue(any("responded" in p for p in outcome["problems"]))
 
@@ -123,7 +123,7 @@ class VerifyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             records = Path(tmp)
             append_jsonl(records / "load.jsonl", self._window(0, 0, {}, valid=False))
-            outcome = load._verify_records(records_dir=records)
+            outcome = load._verify_records(records_dir=records, executed=1)
             self.assertFalse(outcome["consistent"])
             self.assertEqual(outcome["validWindows"], 0)
 
@@ -158,6 +158,31 @@ class LoadRunTest(unittest.TestCase):
                      for i in range(10))
         return load.prepare_load(self.path, executor_script=self.script,
                                  session_factory=lambda: self.session, now=lambda: next(times))
+
+    def test_summary_checks_only_the_executed_prefix_and_counts_actual_records(self):
+        self.session.cluster.exec.return_value = json.dumps({
+            "issued": 1, "completed": 1, "targetArrivals": 1, "unissued": 0, "ordersCreated": 0,
+            "results": {**dict.fromkeys(load.RESULT_KINDS, 0), "success": 1}, "latencyMs": {},
+        })
+        for executed, indices, expected in (
+            (4, [0, 1, 2, 3], True), (4, [0, 1, 3], False), (4, [0, 1, 1, 3], False),
+            (4, [0, 2, 1, 3], False), (4, [], False), (2, [0, 1], True), (2, [0, 2], False),
+            (2, [0, 1, 2], False), (2, [0, True], False), (0, [], True),
+        ):
+            with self.subTest(executed=executed, indices=indices), tempfile.TemporaryDirectory() as tmp:
+                job = self.prepare()
+                rows = [job.run_next().record for _ in range(executed)]
+                for index in indices:
+                    row = rows[index] if index < executed else rows[-1]
+                    append_jsonl(Path(tmp) / "load.jsonl", {**row, "windowIndex": index})
+                report = job.summarize(Path(tmp))
+                verification = report["verification"]
+                self.assertEqual(report["windowsPlanned"], 4)
+                self.assertEqual(report["stoppedEarly"], executed < 4)
+                self.assertEqual(report["windowsWritten"], len(indices))
+                self.assertEqual(verification["windows"], len(indices))
+                self.assertEqual(verification["consistent"], expected)
+                self.assertEqual(bool(verification["problems"]), not expected)
 
     def test_invalid_target_never_breaks_summary(self):
         job = self.prepare()

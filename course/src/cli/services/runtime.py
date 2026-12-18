@@ -11,8 +11,8 @@ from lib.kubernetes import Cluster
 
 from . import ServiceError, records, require
 from .manifests import overlay_namespace
-from .settings import ProjectSettings
-from .state import business_deployments, read_control_mode
+from .shared.resources import business_deployments, read_control_mode
+from .shared.settings import ProjectSettings
 
 # 压测与指标抓取的固定执行器（商城内的 checkout Pod，保证三组对照压测位置一致）
 DEFAULT_EXECUTOR = "deployment/checkout"
@@ -62,7 +62,7 @@ class Session:
         """只读访问按需读取 overlay，部署由渲染后的 Catalog 确定命名空间。"""
         return overlay_namespace(self.settings)
 
-    # ------------------------------------------------------------------ 实时状态（state）
+    # ------------------------------------------------------------------ 集群资源与副本控制模式
     def namespace_exists(self) -> bool:
         return bool(self.cluster.get_optional("namespace", self.namespace))
 

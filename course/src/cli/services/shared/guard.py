@@ -1,4 +1,4 @@
-"""操作锁与状态记录：deploy / stop / restore / scale 共用同一个集群 Lease。"""
+"""管理集群操作共用的 Lease，检查命名空间归属，并读写平台操作记录。"""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from lib.kubernetes import Cluster, KubernetesError, quantity
 
-from . import OWNER, ServiceError, require
+from .. import OWNER, ServiceError, require
 from .settings import ProjectSettings
 
 
@@ -19,23 +19,38 @@ def _utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def ensure_namespace(cluster: Cluster, name: str, *, check_write: Callable[[], None] | None = None) -> None:
-    """校验归属，缺失时仅在获得写入资格后创建命名空间。"""
+class LeaseBusy(ServiceError):
+    """另一个操作持有有效租约。"""
+
+
+class LeaseLost(ServiceError):
+    """续租时发现 Lease 已不存在或持有者已变更。"""
+
+
+def _owned_namespace(cluster: Cluster, name: str) -> bool:
     existing = cluster.get_optional("namespace", name)
-    if existing:
-        require(all(existing["metadata"].get("labels", {}).get(k) == v for k, v in OWNER.items()),
-                f"Namespace ownership mismatch: {name}")
-        return
-    obj = {"apiVersion": "v1", "kind": "Namespace",
-           "metadata": {"name": name, "labels": OWNER}}
+    if existing is None:
+        return False
+    require(OWNER.items() <= existing["metadata"].get("labels", {}).items(),
+            f"Namespace ownership mismatch: {name}")
+    return True
+
+
+def _create_namespace(cluster: Cluster, name: str) -> None:
+    obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": OWNER}}
     try:
-        if check_write is not None:
-            check_write()
         cluster.create(obj)
     except KubernetesError:
-        existing = cluster.get_optional("namespace", name)
-        require(existing and all(existing["metadata"].get("labels", {}).get(k) == v for k, v in OWNER.items()),
-                f"Cannot establish namespace ownership: {name}")
+        # 并发初始化时，只有已由平台持有的命名空间可以复用。
+        if not _owned_namespace(cluster, name):
+            raise
+
+
+def ensure_namespace(cluster: Cluster, name: str, *, check_write: Callable[[], None]) -> None:
+    """核对业务命名空间的归属。若命名空间不存在，则先检查操作锁，再创建命名空间。"""
+    if not _owned_namespace(cluster, name):
+        check_write()
+        _create_namespace(cluster, name)
 
 
 def validate_cluster(cluster: Cluster, cluster_config: Mapping) -> list[dict]:
@@ -60,7 +75,7 @@ def validate_cluster(cluster: Cluster, cluster_config: Mapping) -> list[dict]:
 
 
 class OperationLock:
-    """集群 Lease 操作锁；续租失败或被发现抢占时停止写入。"""
+    """通过集群 Lease 串行执行写操作。后台线程负责续租，调用方在每次写入前检查租约。"""
 
     def __init__(self, cluster: Cluster, settings: ProjectSettings, namespace: str,
                  *, log: Callable[[str], None]) -> None:
@@ -80,20 +95,19 @@ class OperationLock:
         self._held = False
 
     def acquire(self, *, timeout_seconds: float | None = None) -> None:
-        """获取锁；已有有效持有者时立即拒绝，不等待。"""
+        """尝试获取操作锁。若锁已被占用，默认立即失败。指定等待时长后会在期限内重试。"""
         deadline = time.monotonic() + (timeout_seconds or 0)
         while True:
             validate_cluster(self.cluster, self.settings.cluster_config)
-            existing_business = self.cluster.get_optional("namespace", self.namespace)
-            if existing_business:
-                ensure_namespace(self.cluster, self.namespace)
-            ensure_namespace(self.cluster, self.control_ns)
+            require(self.namespace != self.control_ns, "Business and control namespaces must be distinct")
+            _owned_namespace(self.cluster, self.namespace)
+            # Lease 存放在控制命名空间中，获取锁前只允许创建该命名空间。
+            if not _owned_namespace(self.cluster, self.control_ns):
+                _create_namespace(self.cluster, self.control_ns)
             try:
                 self._take()
                 break
-            except ServiceError as error:
-                if "holds the cluster Lease" not in str(error):
-                    raise
+            except LeaseBusy:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(1)
@@ -119,7 +133,7 @@ class OperationLock:
                 expiry = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(
                     seconds=int(spec.get("leaseDurationSeconds", 60)))
             if spec.get("holderIdentity") and expiry and expiry > _utc():
-                raise ServiceError("Another environment operation holds the cluster Lease")
+                raise LeaseBusy("Another environment operation holds the cluster Lease")
         lease = {
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
@@ -141,18 +155,18 @@ class OperationLock:
         while not self._stop.wait(self.renew_seconds):
             try:
                 current = self._lease()
-                require(current and current["spec"].get("holderIdentity") == self.holder,
-                        "Lease taken by another operation")
+                if not current or current["spec"].get("holderIdentity") != self.holder:
+                    raise LeaseLost("Lease taken by another operation")
                 current["spec"]["renewTime"] = _utc().isoformat()
                 self.cluster.replace(current)
                 self._last_success = time.monotonic()
-            except Exception as error:  # 续租失败后，超时前仍允许收尾
-                if "another operation" in str(error) or time.monotonic() - self._last_success >= self.lease_seconds:
+            except Exception as error:  # 租约丢失时立即停止续租，其他错误可在租约到期前重试。
+                if isinstance(error, LeaseLost) or time.monotonic() - self._last_success >= self.lease_seconds:
                     self._error = str(error)
                     return
 
     def check(self) -> None:
-        """长任务每个阶段前检查；租约丢失必须停止写入。"""
+        """检查当前操作是否仍持有有效租约。检查失败时调用方必须停止写入。"""
         if not self._held:
             raise ServiceError("Cluster Lease is not held")
         require(not self._error and time.monotonic() - self._last_success < self.lease_seconds,
@@ -195,7 +209,7 @@ def _state_object(settings: ProjectSettings, value: dict) -> dict:
 
 
 def read_state(cluster: Cluster, settings: ProjectSettings) -> dict:
-    """只读操作记录。未安装返回空字典，损坏的状态不可用于部署。"""
+    """读取平台操作记录。记录不存在时返回空字典，格式损坏时抛出异常。"""
     if not cluster.get_optional("namespace", settings.control_ns):
         return {}
     existing = cluster.get_optional("configmap", str(settings.control_plane["stateConfigMap"]), settings.control_ns)
@@ -212,11 +226,11 @@ def read_state(cluster: Cluster, settings: ProjectSettings) -> dict:
 
 def write_state(cluster: Cluster, settings: ProjectSettings, check_write: Callable[[], None],
                 phase: str, **details: object) -> dict:
-    """记录阶段与诊断字段；必须持有 Lease。"""
+    """持锁更新操作阶段和诊断信息，保留仍然有效的部署记录。"""
     check_write()
     previous = read_state(cluster, settings)
     if "mode" in details and details["mode"] != previous.get("mode"):
-        # Stopping/restoring can change the owner without deploying the new mode.
+        # 停机或恢复可能改变控制模式。旧模式的参数、清单和控制器摘要随之失效。
         previous.pop("paramsSha256", None)
         previous.pop("manifestSha256", None)
         previous.pop("controllerConfigSha256", None)

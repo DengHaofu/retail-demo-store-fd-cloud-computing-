@@ -1,104 +1,19 @@
-"""B2 deployment. Stage one immutable set of inputs before transferring control."""
+"""检查 B2 的部署条件，启停控制器并核对其镜像、配置和健康状态。"""
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
 
-from lib.config import canonical_json, params_sha256, require_keys, sha256_bytes
+from lib.config import canonical_json, sha256_bytes
 
 from cli.services import OWNER, images, require
+from cli.services.shared.resources import pod_ready
 from cli.services.state import controller_snapshot
-from . import Bundle, Control, assert_only_owner
-
-
-def _config(control: Control) -> Mapping[str, object]:
-    config = control.control_plane.get("controller")
-    require(isinstance(config, Mapping) and config.get("manifest"),
-            "B2 dependency unavailable: T03 controller has not been delivered")
-    return config
-
-
-def runtime_config(control: Control, params: Mapping) -> str:
-    require_keys(params, ("reservationReplicas", "intervalSeconds", "httpPort", "metricsPort",
-                          "requestTimeoutSeconds", "dryRun", "policy"), where="autoscaler")
-    require("namespace" not in params and params["dryRun"] is False, "B2 requires derived namespace and live mode")
-    require(type(params["reservationReplicas"]) is int and params["reservationReplicas"] == 0,
-            "B2 must replace the reservation")
-    for key in ("intervalSeconds", "requestTimeoutSeconds", "httpPort", "metricsPort"):
-        require(type(params[key]) is int and params[key] > 0, f"Invalid B2 {key}")
-    require(max(params["httpPort"], params["metricsPort"]) <= 65535, "Invalid B2 port")
-    policy = params["policy"]
-    require(isinstance(policy, dict), "Invalid policy")
-    require_keys(policy, ("tolerance", "staleSeconds", "scaleUp", "scaleDown", "services"), where="policy")
-    services = policy["services"]
-    require(isinstance(services, list) and all(isinstance(row, dict) for row in services)
-            and len(services) == len(control.targets)
-            and {row.get("name") for row in services} == set(control.targets), "B2 targets mismatch or duplicate")
-    bounds = control.params("hpa")
-    for row in services:
-        for key in ("minReplicas", "maxReplicas"):
-            require(type(row.get(key)) is int and row[key] == bounds[key], f"B2/HPA {key} mismatch")
-    runtime = dict(params, namespace=control.namespace)
-    runtime.pop("reservationReplicas")
-    return canonical_json(runtime)
-
-
-def prepare(control: Control, image: dict) -> Bundle:
-    config = _config(control)
-    require(config.get("shutdownContract") == "SIGTERM-quiesce-before-exit", "Invalid B2 shutdown contract")
-    params = control.params("autoscaler")
-    text = runtime_config(control, params)
-    digest = sha256_bytes(text.encode("utf-8"))
-    objects = control.cluster.render_manifest(control.tools.resolve(config["manifest"]))
-    require(len(objects) == 1 and objects[0]["kind"] == "Deployment", "Expected one B2 Deployment")
-    obj = objects[0]
-    obj.pop("status", None)
-    obj["metadata"].update(name=control.controller, namespace=control.control_ns)
-    obj["metadata"].setdefault("labels", {}).update(OWNER)
-    spec = obj["spec"]
-    template = spec["template"]
-    pod = template["spec"]
-    require(spec.get("replicas") == 1 and spec["strategy"]["type"] == "Recreate"
-            and len(pod["containers"]) == 1 and not pod.get("initContainers")
-            and pod.get("terminationGracePeriodSeconds") == 60 and pod.get("automountServiceAccountToken"),
-            "B2 requires a single Recreate process with ServiceAccount and 60s grace")
-    pod["serviceAccountName"] = control.controller
-    container = pod["containers"][0]
-    require(container.get("name") == "autoscaler" and all(
-        container.get(probe, {}).get("httpGet", {}).get("path") == path
-        and container[probe]["httpGet"]["port"] == "http"
-        for probe, path in (("livenessProbe", "/healthz"), ("readinessProbe", "/readyz"))),
-        "Invalid B2 container or probes")
-    require(container["command"] == ["python", "-B", "-m", "autoscaler.main"]
-            and container["args"] == ["start", "--config", "/etc/autoscaler/config.json"]
-            and container["imagePullPolicy"] == "Never"
-            and container["volumeMounts"] == [{"name": "config", "mountPath": "/etc/autoscaler", "readOnly": True}],
-            "Invalid B2 entrypoint, image policy or config mount")
-    budget = control.control_plane["controlRequests"]
-    container["resources"] = {"requests": budget, "limits": {"memory": budget["memory"]}}
-    container["ports"] = [{"name": "http", "containerPort": params["httpPort"]}]
-    name = control.controller + "-config"
-    pod["volumes"][0]["configMap"]["name"] = name
-    cm = {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": name, "namespace": control.control_ns, "labels": OWNER},
-          "data": {"config.json": text}}
-    container["image"] = image["localRef"]
-    # Validate with the actual C parser from the built image, without cluster access.
-    validator = ("from pathlib import Path\n"
-                 "from autoscaler import main\n"
-                 "if not hasattr(main, 'load_config'): raise SystemExit('B2 requires T03 controller sources')\n"
-                 "main.load_config(Path('/dev/stdin'))")
-    control.tools.docker_run("run", "--rm", "--network", "none", "-i", image["localRef"], "python", "-B", "-c",
-                   validator, stdin=text)
-    template["metadata"].setdefault("annotations", {}).update({
-        "course.retail/config-sha256": digest, "course.retail/image-digest": image["configDigest"]})
-    return Bundle([cm, obj], image, {"controllerConfigSha256": digest,
-                                     "controllerImageDigest": image["configDigest"],
-                                     "paramsSha256": params_sha256(params)})
+from . import Control, assert_only_owner
 
 
 def check_access(control: Control) -> None:
-    """Inspect effective grants, including other bindings to the controller account."""
+    """检查控制器服务账号实际拥有的权限，包括其他角色绑定授予的权限。"""
     subject = f"system:serviceaccount:{control.control_ns}:{control.controller}"
     review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
               "spec": {"namespace": control.namespace}}
@@ -110,7 +25,7 @@ def check_access(control: Control) -> None:
     for rule in status["resourceRules"]:
         if not set(rule["verbs"]).difference({"get", "list", "watch"}):
             continue
-        # Kubernetes grants all authenticated accounts access to self-reviews.
+        # 账号查询自身权限和身份的操作不涉及修改业务资源。
         if set(rule["apiGroups"]) <= {"authorization.k8s.io", "authentication.k8s.io"} and all(
                 name.startswith("selfsubject") for name in rule["resources"]):
             continue
@@ -146,23 +61,41 @@ def start(control: Control) -> Mapping[str, object]:
     control.check_lease()
     control.cluster.apply(bundle.objects, dry_run=False)
     control.cluster.wait_workload("deployment", control.controller, namespace=control.control_ns, replicas=1)
-    return verify(control)
+    return assert_only_owner(control, "autoscaler")
 
 
-def verify(control: Control) -> dict:
-    owner = assert_only_owner(control, "autoscaler")
+def verify(control: Control, *, recorded: Mapping | None = None) -> None:
+    """核对 B2 的运行状态、配置和镜像。部署时以本次准备的规格为准，独立核验时以部署记录为准。"""
+    assert_only_owner(control, "autoscaler")
     controller = control.cluster.get("deployment", control.controller, namespace=control.control_ns)
     pods = control.cluster.workload_pods("deployment", control.controller, namespace=control.control_ns)
-    require(len(pods) == 1 and not pods[0]["metadata"].get("deletionTimestamp"), "B2 Pod is terminating")
-    config = control.cluster.get("configmap", control.b2.objects[0]["metadata"]["name"], namespace=control.control_ns)
-    require(config["data"] == control.b2.objects[0]["data"], "B2 ConfigMap drift")
-    images.verify_running_images(control.tools, [control.b2.image], [controller], pods)
+    require(len(pods) == 1 and not pods[0]["metadata"].get("deletionTimestamp")
+            and pod_ready(pods[0]), "Expected one ready, non-terminating B2 Pod")
+    if recorded is None:
+        require(control.b2 is not None, "Missing prepared B2 deployment")
+        identity = control.b2.identity
+        image = control.b2.image
+    else:
+        require(recorded.get("mode") == "autoscaler" and recorded.get("controllerImageDigest")
+                and recorded.get("controllerConfigSha256"), "Missing deployed B2 identity")
+        identity = recorded
+        containers = controller["spec"]["template"]["spec"]["containers"]
+        require(len(containers) == 1 and containers[0]["name"] == "autoscaler", "Unexpected B2 container")
+        image = {"name": "autoscaler", "localRef": containers[0]["image"],
+                 "configDigest": identity["controllerImageDigest"]}
+    config = control.cluster.get("configmap", control.controller + "-config", namespace=control.control_ns)
+    require(all(OWNER.items() <= obj["metadata"].get("labels", {}).items() for obj in (controller, config)),
+            "Foreign B2 resource")
+    data = config.get("data") or {}
+    require(set(data) == {"config.json"} and isinstance(data["config.json"], str)
+            and sha256_bytes(data["config.json"].encode("utf-8")) == identity["controllerConfigSha256"],
+            "B2 ConfigMap drift")
+    images.verify_running_images(control.tools, [image], [controller], pods)
     state = snapshot(control, controller, pods)
     control.save("controller-runtime", state)
-    require(state["healthy"] and state["ready"] == 1 and state["lastSuccessAt"]
-            and state["configSha256"] == control.b2.identity["controllerConfigSha256"],
+    require(state["healthy"] and state["desired"] == state["actual"] == state["ready"] == 1 and state["lastSuccessAt"]
+            and state["configSha256"] == identity["controllerConfigSha256"],
             "Controller unhealthy or loaded config differs from deployment")
-    return {**owner, **control.b2.identity}
 
 
 def stop(control: Control) -> Mapping[str, object]:

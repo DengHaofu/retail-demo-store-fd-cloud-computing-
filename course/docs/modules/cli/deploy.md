@@ -31,7 +31,7 @@ python -B -m cli deploy autoscaler
 python -B -m cli stop
 ```
 
-**验收前先确认实验排期和数据可清理。** 默认验收包含模式切换、两条 HPA 负载、节点重启和业务数据清理。可用 `--checks` 只重跑指定项。宿主级 `restart-desktop` 需要单独显式选择，默认不执行。
+**验收前先确认实验排期和数据可清理。** 默认验收包含模式切换、两条 HPA 负载、节点重启和业务数据清理。用 `--checks` 选择常规检查子集时，收尾仍会切回 fixed，检测到业务数据会调用恢复清理。宿主级 `restart-desktop` 需要单独显式选择，默认不执行。
 
 ```powershell
 python -B -m cli status --check
@@ -55,12 +55,19 @@ python -B -m cli status --check --checks autoscaler
 
 `deploy.py` 在操作锁内依次准备镜像、生成清单、制定计划、执行并按需冒烟。`rollout` 在写入前复核现场，切换时先做预检，再确认旧控制方已退出、交接预留、应用固定基线、启动目标模式并核验唯一控制方。启动失败时，只有旧控制方已退出且新控制方清理成功，才尝试恢复 fixed。即使恢复成功，仍返回最初的错误。
 
-首次部署安装商城。重复部署 fixed 会重新应用固定基线。重复部署 HPA 或 B2 时，身份匹配就保留控制器并复核，身份变化则重建。普通部署拒绝绕过未完成的恢复，`stop` 保留恢复阶段。`scale` 不切换模式或改参数文件。
+首次部署安装商城。重复部署 fixed 会重新应用固定基线。重复部署 HPA 或 B2 时，身份匹配就保留控制器并复核，身份变化则重建。普通部署拒绝绕过未完成的恢复。停机复核通过后由 `workloads.stop_workloads` 记录 `stopped`，若原阶段为 `restoring` 或 `restore-failed`，则保留原阶段和恢复信息。`scale` 不切换模式或改参数文件。
 
 - 模式接口由 [rollout/modes](../../../src/cli/services/rollout/modes/) 定义，包括 `check / start / stop / status`。扩展时提供 `services/rollout/modes/<name>.py` 和 `course/deploy/control/<mode>/` 参数目录。
 - 模式参数以 `course/deploy/control/<mode>/params.json` 为准，控制器配置经 ConfigMap 挂载，调参无需重建镜像。内部模式映射保留 B0、B1、B2，命令行和状态记录统一使用 `fixed`、`hpa`、`autoscaler`。
 - 部署记录 `mode`、`version`、`digest`、`paramsSha256` 和 `manifestSha256`。清单摘要包含渲染后的商城清单、目标模式对象及探针、preStop 和宽限期等生命周期配置。
 - 切换时先更新完整身份，再写 `mode-after` 快照。`status` 查询集群记录的身份。B2 另以 `controllerConfigSha256` 和 `controllerImageDigest` 区分控制器配置和镜像，商城摘要保持独立。
+
+## 核验与证据
+
+- 安装或切换中的固定基线由 `verify_baseline` 核对工作负载、PVC、就绪副本和运行镜像，写入 `verify-baseline.json`。此时目标控制器可以尚未启动。
+- 部署完成、复用、切换失败后恢复 fixed 和独立验收共用 `verify_deployment`。它还核对唯一控制方和模式配置，通过后保存 `verify-result.json`。目标切换失败时应同时查看 `switch-failure.json` 和命令结果，恢复成功仍会报告切换失败。
+- B2 必须有且仅有一个就绪且非终止中的控制器 Pod，实际镜像、ConfigMap 和控制器加载的配置摘要必须与部署身份一致，健康检查须通过。部署使用本次准备的身份，独立核验只读现有记录与现场，缺少 B2 身份即失败。普通 `status` 仍可诊断不完整的现场。
+- 锁前只允许初始化存放 Lease 的控制命名空间。业务命名空间缺失时须在持锁复核后创建。验收中的竞争命令须返回运行失败，且其证据目录含 `lease-busy.json` 的 `reason=lease_busy`，其他失败不能证明互斥生效。
 
 ## 源码与资产
 
@@ -68,12 +75,13 @@ python -B -m cli status --check --checks autoscaler
 
 | [服务模块](../../../src/cli/services/) | 责任 |
 | --- | --- |
-| `guard.py` | 校验节点和命名空间归属，获取及续租 Lease，读写操作阶段与已部署身份 |
-| `images.py`、`controller_image.py` | 核验商城、指标与 B2 镜像的来源、传输和节点身份 |
-| `manifests.py` | 从 Catalog 派生资源集合、卷映射、清单和身份 |
-| `rollout/` | 制定计划、准备实验台、交接控制权、部署并核验，模式驱动留在 `modes/` |
+| `shared/guard.py` | 校验节点和命名空间归属，获取及续租 Lease，读写操作阶段与已部署身份 |
+| [images/](../../../src/cli/services/images/) | `prepare.py` 检查模式与依赖后准备商城及指标镜像，`controller.py` 处理 B2 镜像与离线配置校验，`runtime.py` 处理 Docker、kind 及镜像身份核验 |
+| `manifests.py` | 渲染并校验 Catalog，派生固定基线、卷映射、HPA 与 B2 对象及部署身份 |
+| [rollout/](../../../src/cli/services/rollout/) | `planning.py` 制定计划，`execution.py` 执行和交接控制权，`lab.py` 准备实验台，`baseline.py` 核对基线，`verification.py` 完成最终核验，`modes/` 保留模式驱动 |
+| `shared/resources.py` | 根据集群资源识别业务服务、判断 Pod 是否就绪以及当前由谁控制副本数 |
 | `state.py`、`workloads.py` | 读取状态与预算，执行手动伸缩、停机和数据恢复 |
-| `probes.py`、`acceptance.py` | 在调用方明确选择时执行购物、数据持久性、后端重启等探针与验收 |
+| `probes.py`、`acceptance.py` | 执行购物、指定次数的接流探针，核对 HPA 负载和回落、控制权、持久性及重启后的恢复。命令保留子进程和 Lease 生命周期 |
 
 预算报告和预算探针都通过会话的 `Cluster.read_resources` 获取快照。共享状态验收中的接流探针使用 `lib.metrics` 解析逐 Pod 计数，比较 Service 请求前后 `GET /catalog/products` 和 `GET /carts/{customerId}/items` 各自的增量，并保留原始指标文本。
 

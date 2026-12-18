@@ -4,7 +4,7 @@ import unittest
 
 from . import ServiceError as DeploymentError
 from .manifests import Catalog, _normalize_manifest, manifest_sha256
-from .settings import MODE_ALIASES, mode_name
+from .shared.settings import MODE_ALIASES, mode_name
 
 
 def workload(kind: str, name: str, component: str, *, replicas: int = 1,

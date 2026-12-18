@@ -1,8 +1,9 @@
-"""保护写操作的租约和状态边界，使用替身代替集群。"""
+"""模拟集群，验证命名空间的创建条件，以及租约失效或记录损坏时的写入保护。"""
 import unittest
 from unittest.mock import Mock, patch
 
-from . import ServiceError, guard
+from .. import ServiceError
+from . import guard
 from .settings import ProjectSettings
 
 
@@ -10,6 +11,29 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         self.cluster = Mock()
         self.settings = ProjectSettings()
+
+    def test_missing_namespace_cannot_be_created_without_write_check(self):
+        self.cluster.get_optional.return_value = None
+        with self.assertRaises((ServiceError, TypeError)):
+            guard.ensure_namespace(self.cluster, "store")
+        self.cluster.create.assert_not_called()
+
+    def test_acquire_only_bootstraps_control_namespace_if_business_disappears(self):
+        store = iter([{"metadata": {"labels": guard.OWNER}}])
+
+        def read(kind, name, *args):
+            if kind == "namespace" and name == "store":
+                return next(store, None)
+            return None
+
+        self.cluster.get_optional.side_effect = read
+        lock = guard.OperationLock(self.cluster, self.settings, "store", log=Mock())
+        with patch.object(guard, "validate_cluster"), patch.object(guard, "Thread"), lock:
+            lock.check()
+        created = [entry.args[0] for entry in self.cluster.create.call_args_list]
+        self.assertEqual([obj["kind"] for obj in created], ["Namespace", "Lease"])
+        self.assertEqual(created[0]["metadata"]["name"], self.settings.control_ns)
+        self.assertEqual(created[1]["metadata"]["namespace"], self.settings.control_ns)
 
     def test_failed_lease_check_after_read_blocks_state_and_namespace_writes(self):
         self.cluster.get_optional.return_value = None

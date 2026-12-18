@@ -1,8 +1,10 @@
-"""模式参数与清单渲染的离线测试；不访问集群。"""
+"""离线验证各模式的参数、清单渲染和控制权检查。"""
 import unittest
+from unittest.mock import Mock
 
 from cli.services import ServiceError as DeploymentError
-from .modes import autoscaler, fixed, hpa, reservation_replicas
+from cli.services.manifests import hpa_objects, reservation_replicas
+from .modes import fixed, hpa
 
 
 class FakeEnvironment:
@@ -28,7 +30,7 @@ class FakeEnvironment:
 
 class HpaObjectsTest(unittest.TestCase):
     def test_two_cpu_hpas_with_shared_bounds(self):
-        objects = hpa.objects(FakeEnvironment())
+        objects = hpa_objects(FakeEnvironment())
         self.assertEqual([item["metadata"]["name"] for item in objects], ["catalog-cpu", "carts-cpu"])
         for item in objects:
             spec = item["spec"]
@@ -37,6 +39,20 @@ class HpaObjectsTest(unittest.TestCase):
             self.assertEqual(spec["metrics"][0]["resource"]["target"]["averageUtilization"], 60)
             self.assertEqual(spec["behavior"]["scaleDown"]["stabilizationWindowSeconds"], 60)
 
+    def test_both_live_and_prepared_hpa_checks_reject_drift(self):
+        control = FakeEnvironment()
+        control.cluster = Mock()
+        items = hpa_objects(control)
+        control.cluster.get.return_value = {"items": items}
+        for prepared in ((), tuple(hpa_objects(control))):
+            control.hpas = prepared
+            with self.subTest(prepared=bool(control.hpas)):
+                hpa.verify(control)
+                items[0]["spec"]["maxReplicas"] += 1
+                with self.assertRaisesRegex(DeploymentError, "configuration drift"):
+                    hpa.verify(control)
+                items[0]["spec"]["maxReplicas"] -= 1
+
     def test_invalid_bounds_are_rejected(self):
         environment = FakeEnvironment(hpa_params={
             "reservationReplicas": 1, "minReplicas": 4, "maxReplicas": 1,
@@ -44,7 +60,7 @@ class HpaObjectsTest(unittest.TestCase):
             "scaleDownWindowSeconds": 60, "scaleDownPeriodSeconds": 30,
         })
         with self.assertRaisesRegex(DeploymentError, "minReplicas"):
-            hpa.objects(environment)
+            hpa_objects(environment)
 
 
 class FixedParamsTest(unittest.TestCase):
@@ -59,10 +75,15 @@ class FixedParamsTest(unittest.TestCase):
             reservation_replicas(environment, "fixed")
 
 
-class AutoscalerHandoffTest(unittest.TestCase):
-    def test_missing_controller_fails_with_delivery_message(self):
-        with self.assertRaisesRegex(DeploymentError, "not been delivered"):
-            autoscaler._config(FakeEnvironment(controller=None))
+class HpaStopTests(unittest.TestCase):
+    def test_checks_all_target_names_before_first_deletion(self):
+        control = Mock(namespace="shop", targets=["catalog"])
+        control.cluster.get.return_value = {"items": [
+            {"metadata": {"name": name, "labels": {"course.retail/managed-by": "environment"}},
+             "spec": {"scaleTargetRef": {"name": name}}} for name in ("catalog", "unknown")]}
+        with self.assertRaises(DeploymentError):
+            hpa.stop(control)
+        control.cluster.delete.assert_not_called()
 
 
 if __name__ == "__main__":

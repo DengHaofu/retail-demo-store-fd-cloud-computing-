@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from cli.services.settings import ProjectSettings
+from cli.services.shared.settings import ProjectSettings
 from lib.config import sha256_file
 
 from . import DeploymentError, command_run, deploy

@@ -1,7 +1,6 @@
-"""部署命令共用的执行上下文，组合 Session 并管理证据、操作锁与状态。"""
+"""为部署命令提供会话，管理操作锁并保存执行结果和诊断证据。"""
 from __future__ import annotations
 
-import json
 import os
 import socket
 import subprocess
@@ -13,14 +12,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.config import sha256_file
 from lib.kubernetes import Cluster
-from lib.kubernetes.images import require_containerd
-from cli.services import ServiceError, guard, require
-from cli.services.settings import (MODES as MODES, ProjectSettings, REPO_ROOT, COURSE_ROOT,
-                                   SRC_ROOT as SRC_ROOT, mode_name)
+from cli.services import ServiceError, images, require, state
+from cli.services.shared import guard
+from cli.services.shared.settings import (COURSE_ROOT as COURSE_ROOT, MODES as MODES, ProjectSettings,
+                                          REPO_ROOT, SRC_ROOT as SRC_ROOT, mode_name)
 from cli.services.runtime import Session
-from cli.services.manifests import Catalog, render_raw
+from cli.services.manifests import Catalog, load_catalog
 from lib.storage import write_json_atomic
 
 DeploymentError = ServiceError
@@ -31,42 +29,37 @@ def utc() -> datetime:
 
 
 def command_run(command: str, function):
-    """构造 DeployContext 并执行；最终结果与失败都写规范 result.json。"""
+    """在独立的部署上下文中执行命令，将结果或失败信息写入 result.json。"""
     env = DeployContext(command)
     try:
-        # Check before taking the Lease. Keep diagnostics and shutdown available on old installations.
+        # 在获取 Lease 前检查镜像存储。即使旧环境未满足镜像要求，也应能查看状态和停机。
         if command not in ("status", "stop"):
-            driver_status = env.docker_run("info", "--format", "{{json .DriverStatus}}")
-            try:
-                require_containerd(json.loads(driver_status))
-            except (ValueError, RuntimeError) as error:
-                raise DeploymentError(str(error)) from error
+            images.check_image_store(env.docker_run)
         result = function(env)
         if isinstance(result, dict):
             if "evidence" not in result:
                 result["evidence"] = env.evidence_rel()
             if "version" not in result:
-                # A checkout may have changed since deployment. Report only recorded identity.
+                # 部署后可能切换过工作区，因此只从部署记录中补充身份字段。
                 recorded = result["recordedState"] if "recordedState" in result else env.state()
                 mode = result.get("finalState", {}).get("mode", result.get("mode"))
-                if mode is None or recorded.get("mode") == mode:
-                    for field in ("version", "digest", "paramsSha256", "manifestSha256",
-                                  "controllerImageDigest", "controllerConfigSha256"):
-                        if field in recorded:
-                            result.setdefault(field, recorded[field])
+                for field, value in state.deployment_identity(mode, recorded).items():
+                    result.setdefault(field, value)
             env.save_result(result)
         return result
     except Exception as error:
         try:
             error.evidence = env.evidence_rel()  # type: ignore[attr-defined]
             env.save_result({"passed": False, "error": str(error), "evidence": env.evidence_rel()})
+            if isinstance(error, guard.LeaseBusy):
+                env.save("lease-busy", {"reason": "lease_busy"})
         except Exception:
             pass
         raise
 
 
 class DeployContext:
-    """一次部署相关命令的执行上下文，业务命名空间以渲染后的清单为准。"""
+    """在同一条命令中复用 Session，并从渲染后的清单中读取业务命名空间。"""
 
     def __init__(self, command: str, config_path: Path | None = None) -> None:
         self.command = command
@@ -80,7 +73,6 @@ class DeployContext:
         self.local_path, self.local = settings.local_path, settings.local
         self.base_manifest, self.overlay = settings.base_manifest, settings.overlay
         self.image_lock_path, self.upstream = settings.image_lock_path, settings.upstream
-        self.control_plane_path, self._control_plane = settings.control_plane_path, settings.control_plane
         self.metrics_path = settings.metrics_path
         self.targets_path = settings.targets_path
 
@@ -90,7 +82,6 @@ class DeployContext:
         self.evidence.mkdir(parents=True)
         self.context = self.session.context
         self.kubeconfig_path = self.session.kubeconfig_path
-        self.kind_binary = COURSE_ROOT / str(self.cluster_config["kind"]["binary"])
         self.docker = ["docker", "--context", str(self.cluster_config["docker"]["context"])]
         self.env = dict(os.environ, DOCKER_CONTEXT=str(self.cluster_config["docker"]["context"]))
         self.seq = 0
@@ -108,7 +99,7 @@ class DeployContext:
         return self.session.cluster
 
     def resolve(self, path: object) -> Path:
-        """解析相对 index.json 的路径。"""
+        """以 index.json 所在目录为基准解析相对路径。"""
         return self.settings.resolve(path)
 
     @property
@@ -116,20 +107,12 @@ class DeployContext:
         return self.catalog().namespace
 
     @property
-    def control_plane(self) -> Mapping[str, object]:
-        return self._control_plane
-
-    @property
-    def metrics_config(self) -> Mapping[str, object]:
-        return self.session.metrics_config
-
-    @property
     def control_ns(self) -> str:
         return self.session.control_ns
 
     @property
     def reservation(self) -> str:
-        return str(self._control_plane["reservationDeployment"])
+        return str(self.settings.control_plane["reservationDeployment"])
 
     @property
     def controller(self) -> str:
@@ -143,10 +126,10 @@ class DeployContext:
         name = mode_name(mode)
         return self.settings.params(name)
 
-    def catalog(self):
-        """渲染后的商城对象目录；缓存一次，供命令派生集合与卷映射。"""
+    def catalog(self) -> Catalog:
+        """首次调用时渲染商城清单并缓存资源目录，后续调用复用该目录。"""
         if self._catalog is None:
-            self._catalog = Catalog(render_raw(self.settings, self.cluster))
+            self._catalog = load_catalog(self.settings, self.cluster)
         return self._catalog
 
     @property
@@ -225,7 +208,7 @@ class DeployContext:
         return value
 
     def save_result(self, value: object) -> object:
-        """规范结果文件：覆盖写 result.json，避免与快照混淆。"""
+        """将最终结果写入固定的 result.json，覆盖同名文件。"""
         write_json_atomic(self.evidence / "result.json", value)
         return value
 
@@ -241,7 +224,7 @@ class DeployContext:
     def validate_cluster(self) -> list[dict]:
         return guard.validate_cluster(self.cluster, self.cluster_config)
 
-    # ------------------------------------------------------------------ 端口转发与 Kind
+    # ------------------------------------------------------------------ 端口转发
     @contextmanager
     def forward(self, resource: str = "service/ui", remote: int = 80) -> Iterator[str]:
         with socket.socket() as sock:
@@ -273,29 +256,6 @@ class DeployContext:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-
-    def kind_load(self, images: Sequence[str], nodes: Sequence[str] | None = None) -> dict[str, str]:
-        require(self.kind_binary.is_file(), f"kind binary missing: {self.kind_binary}")
-        require(sha256_file(self.kind_binary) == self.cluster_config["kind"]["sha256"],
-                "kind binary digest changed")
-        workers = list(nodes or [node["name"] for node in self.cluster_config["nodes"] if node["role"] == "worker"])
-        self.log(f"Importing {len(images)} images into {','.join(workers)}")
-        from lib.kubernetes.images import load_archive
-
-        def run_kind(*args, **kwargs):
-            self.check_lease()
-            return self.run_logged([str(self.kind_binary), *args], **kwargs)
-
-        try:
-            return load_archive(
-                self.docker_run,
-                run_kind,
-                list(images), str(self.cluster_config["cluster"]["name"]), workers,
-                timeout=float(self.cluster_config["timeouts"].get("imageLoadSeconds", 180)),
-                record=lambda facts: self.save("image-transport", facts),
-            )
-        except RuntimeError as error:
-            raise DeploymentError(str(error)) from error
 
     # ------------------------------------------------------------------ 操作锁与状态
     @contextmanager

@@ -1,17 +1,20 @@
-"""部署用例编排。命令负责互斥、证据和可选冒烟，交接顺序由 rollout 维护。"""
+"""在持有操作锁期间执行部署，保存证据，并按需运行购物流程冒烟测试。"""
 from __future__ import annotations
 
-from cli.services import images, manifests, rollout
+from cli.services import images, manifests, probes, rollout
 
-from . import DeployContext, command_run, mode_name, probes, require, status
-from .operations import deployment, live_mode
+from . import DeployContext, command_run, mode_name, require, status
+from .operations import deployment, image_tools, live_mode
+from .probes import tools as probe_tools
 
 
-def _apply(env: DeployContext, target: str, *, exercise_switch: bool = False) -> tuple[rollout.DeploymentResult, images.PreparedImages]:
-    ops = deployment(env)
+def _apply(env: DeployContext, target: str, *, exercise_switch: bool = False,
+           controller_available: bool = True) -> tuple[rollout.DeploymentResult, images.PreparedImages]:
+    tools = image_tools(env, controller_available=controller_available)
+    ops = deployment(env, tools)
     current = rollout.read_current(ops)
     current.validate()
-    prepared = images.prepare_images(ops.control.tools, mode=target, reuse_retail=exercise_switch)
+    prepared = images.prepare_images(tools, mode=target, reuse_retail=exercise_switch)
     spec = manifests.render_manifest(target, prepared, catalog=ops.catalog, control=ops.control,
                                      version=str(env.upstream["tag"]))
     env.save("rendered", spec.baseline)
@@ -19,9 +22,9 @@ def _apply(env: DeployContext, target: str, *, exercise_switch: bool = False) ->
     return rollout.apply_deployment(plan, ops=ops), prepared
 
 
-def switch(env: DeployContext, target: str) -> dict:
-    """验收在已持有的 Lease 内演练实际切换，复用已安装的实验台和商城镜像。"""
-    result, _ = _apply(env, mode_name(target), exercise_switch=True)
+def switch(env: DeployContext, target: str, *, controller_available: bool = True) -> dict:
+    """验收期间复用已有的实验台和商城镜像，在同一次持锁操作中完成模式切换。"""
+    result, _ = _apply(env, mode_name(target), exercise_switch=True, controller_available=controller_available)
     require(result.after is not None, "Missing mode-after snapshot")
     return result.after
 
@@ -45,7 +48,7 @@ def _run(env: DeployContext, *, mode: str, smoke: bool) -> dict:
         if smoke:
             env.check_lease()
             require(live_mode(env) == target, "Shopping smoke requires a stable mode")
-            shopping = probes.smoke(env)
+            shopping = probes.smoke(probe_tools(env))
         return {
             **result.identity,
             "images": prepared["images"],

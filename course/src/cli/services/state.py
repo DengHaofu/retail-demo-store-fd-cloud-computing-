@@ -1,7 +1,7 @@
-"""平台只读状态与预算。现场控制权、实际用量和部署记录彼此独立。"""
+"""查询集群状态和资源预算，结合操作记录生成诊断信息。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING, TypedDict
@@ -10,7 +10,8 @@ from lib.config import ConfigError
 from lib.kubernetes import Cluster, effective_requests, quantity
 
 from . import require
-from .settings import ProjectSettings
+from .shared.resources import control_mode_from_resources, read_control_resources
+from .shared.settings import ProjectSettings
 
 if TYPE_CHECKING:
     from .manifests import Catalog
@@ -19,64 +20,33 @@ if TYPE_CHECKING:
 INCOMPLETE_RESTORE_PHASES = ("restoring", "restore-failed")
 
 
-def is_business_deployment(item) -> bool:
-    return (item.get("kind", "Deployment") == "Deployment"
-            and item.get("spec", {}).get("template", {}).get("metadata", {}).get("labels", {})
-            .get("app.kubernetes.io/component") == "service")
-
-
-def pod_ready(pod) -> bool:
-    """Pod 就绪：任一 Ready 条件为 True。"""
-    return any(condition.get("type") == "Ready" and condition.get("status") == "True"
-               for condition in pod.get("status", {}).get("conditions", []))
-
-
-def business_deployments(cluster, namespace: str) -> list[dict]:
-    if not cluster.get_optional("namespace", namespace):
-        return []
-    return [item for item in cluster.get("deployments", namespace=namespace)["items"]
-            if is_business_deployment(item)]
-
-
-def _control_resources(cluster: Cluster, namespace: str, control_ns: str,
-                       controller: str) -> tuple[list, dict | None, list]:
-    hpas = cluster.get("hpa", namespace=namespace)["items"]
-    obj = cluster.get_optional("deployment", controller, control_ns)
-    pods = cluster.workload_pods("deployment", controller, namespace=control_ns) if obj else []
-    return hpas, obj, pods
-
-
-def _control_mode(hpas: list, obj: dict | None, pods: list, targets: Sequence[str]) -> str:
-    active = bool(pods) or bool(obj and obj["spec"].get("replicas", 0))
-    if active and hpas:
-        return "CONFLICT"
-    if active:
-        return "autoscaler"
-    if hpas:
-        valid = (len(hpas) == len(set(targets))
-                 and {item["spec"]["scaleTargetRef"]["name"] for item in hpas} == set(targets))
-        return "hpa" if valid else "CONFLICT"
-    return "fixed"
-
-
-def read_control_mode(cluster: Cluster, namespace: str, control_ns: str, controller: str,
-                      targets: Sequence[str]) -> str:
-    """只读现场资源。命名空间不存在返回 missing，同时存在多个控制方返回 CONFLICT。"""
-    if not cluster.get_optional("namespace", namespace):
-        return "missing"
-    return _control_mode(*_control_resources(cluster, namespace, control_ns, controller), targets)
-
-
 def status_mode(actual: str, recorded: Mapping) -> str:
-    """保留旧 CLI 诊断值。恢复阶段只覆盖无自动控制方的 fixed，不覆盖实时冲突。"""
+    """若当前模式为 fixed，优先显示未完成的恢复阶段或切换失败状态。其他模式保持原样。"""
     phase = recorded.get("phase")
     if actual == "fixed" and phase in (*INCOMPLETE_RESTORE_PHASES, "switch-failed"):
         return str(phase)
     return actual
 
 
+def deployment_identity(mode: str | None, recorded: Mapping) -> dict:
+    """从部署记录中提取身份字段。指定模式与记录不符时返回空字典。"""
+    if mode is not None and mode != recorded.get("mode"):
+        return {}
+    fields = ("version", "digest", "paramsSha256", "manifestSha256",
+              "controllerImageDigest", "controllerConfigSha256")
+    return {name: recorded[name] for name in fields if name in recorded}
+
+
+def diagnostic_snapshot(cluster: Cluster, settings: ProjectSettings, namespace: str,
+                        read_state: Callable[[], dict]) -> dict:
+    """合并集群状态和操作记录。业务命名空间不存在时跳过记录查询，保留 missing 状态。"""
+    current = read_status(cluster, settings, namespace)
+    recorded = {} if current["mode"] == "missing" else read_state()
+    return {**current, "mode": status_mode(current["mode"], recorded), "recordedState": recorded}
+
+
 def control_usage(cluster: Cluster, control_ns: str) -> dict:
-    """记录控制组件实际用量；缺失不是零用量。"""
+    """采集控制组件的实际用量。查询失败时记录原因，避免将缺失的指标计为零。"""
     samples, errors = [], []
     for namespace in (control_ns, "kube-system"):
         try:
@@ -100,7 +70,7 @@ def control_usage(cluster: Cluster, control_ns: str) -> dict:
 
 
 def controller_snapshot(cluster: Cluster, control_ns: str, controller: dict | None, pods: list) -> dict:
-    """只读控制器健康和最近执行结果，无法访问时保留 Pod 身份和诊断信息。"""
+    """读取控制器的健康状态和最近一次执行结果。无法访问控制器时保留 Pod UID 和错误信息。"""
     spec = controller["spec"] if controller else {}
     observed = controller.get("status", {}) if controller else {}
     state = {"desired": spec.get("replicas", 0), "actual": observed.get("replicas", 0),
@@ -141,7 +111,7 @@ class PlatformSnapshot(TypedDict):
 
 
 def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> PlatformSnapshot:
-    """只读平台现场，不读取部署记录。资源查询失败向上报告，指标缺失保留原因。"""
+    """查询集群当前状态，不读取部署记录。资源查询失败时抛出异常，控制组件的指标查询失败时记录原因。"""
     control_ns = settings.control_ns
     usage = control_usage(cluster, control_ns)
     metrics_api = bool(cluster.apiservice("v1beta1.metrics.k8s.io"))
@@ -151,7 +121,7 @@ def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> 
     workloads = cluster.get("deployments", namespace=namespace)["items"]
     stateful = cluster.get("statefulsets", namespace=namespace)["items"]
     # 从同一组现场对象同时派生模式与明细，避免再次读取时恰好遇到控制权切换。
-    hpas, obj, pods = _control_resources(cluster, namespace, control_ns, settings.controller)
+    hpas, obj, pods = read_control_resources(cluster, namespace, control_ns, settings.controller)
     controller = controller_snapshot(cluster, control_ns, obj, pods)
     controller["usage"] = [row for row in usage["samples"]
                            if row["namespace"] == control_ns and row["pod"].startswith(settings.controller + "-")]
@@ -163,7 +133,7 @@ def read_status(cluster: Cluster, settings: ProjectSettings, namespace: str) -> 
             "ready": workload.get("status", {}).get("readyReplicas", 0),
         }
     return {
-        "mode": _control_mode(hpas, obj, pods, settings.targets),
+        "mode": control_mode_from_resources(hpas, obj, pods, settings.targets),
         "hpas": [{
             "name": item["metadata"]["name"],
             "target": item["spec"]["scaleTargetRef"]["name"],
@@ -202,7 +172,10 @@ class BudgetSnapshot(TypedDict):
 
 def read_budget(cluster: Cluster, settings: ProjectSettings, catalog: Catalog, *,
                 on_resources: Callable[[Mapping], object] | None = None) -> BudgetSnapshot:
-    """读取预算及实际用量。可将原始账目交给证据回调，预算不足时抛出 ServiceError。"""
+    """核对工作节点的资源预算，并单独报告控制组件的实际用量。
+
+    可通过回调保存校验前的原始资源快照。预算不足时抛出 ServiceError。
+    """
     namespace, control_ns = catalog.namespace, settings.control_ns
     data = cluster.read_resources(namespace=namespace, deployments=catalog.business_services)
     if on_resources is not None:

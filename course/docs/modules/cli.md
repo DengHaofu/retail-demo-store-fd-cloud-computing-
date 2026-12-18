@@ -18,24 +18,35 @@ flowchart TB
     A["入口 cli.__main__ / output"] --> B["命令 cli.commands：deploy / query / observe / load"]
     B --> C["服务 cli.services：部署与平台、查询、采样、压测"]
     C --> D["技术 lib：kubernetes / metrics / config / storage"]
+    B --> S["共享规则 cli.services.shared"]
+    C --> S
+    S --> D
     B -->|运行记录| D
 ```
 
 [commands/](../../src/cli/commands/) 的各命令组独立编排一次用例，选择可选步骤，管理前台循环、信号和证据。[services/](../../src/cli/services/) 负责取数、业务判断、执行与复核，可调用 Lib。服务不导入命令，不接收 `DeployContext` 或命令行参数对象，不输出 CLI 结果。写操作在关键步骤前通过回调复核 Lease。
 
+[shared/](../../src/cli/services/shared/) 集中管理配置、操作锁、集群资源判断和事件转换。命令和业务服务都可以使用这些模块。`shared` 不导入外层业务模块。组装会话的 `runtime.py` 还需要清单和记录服务，因此保留在 `services/`。
+
+| 共享模块 | 职责 |
+| --- | --- |
+| [settings](../../src/cli/services/shared/settings.py) | 根据部署索引按需读取项目配置，解析路径和模式参数 |
+| [guard](../../src/cli/services/shared/guard.py) | 校验集群与命名空间归属，管理 Lease，读写平台操作记录 |
+| [resources](../../src/cli/services/shared/resources.py) | 识别业务服务，判断 Pod 就绪状态和当前副本控制模式 |
+| [events](../../src/cli/services/shared/events.py) | 将 Kubernetes 事件、Pod 状态变化和控制器决策日志转换为统一的事件记录 |
+
 | 服务 | 职责 |
 | --- | --- |
-| `settings.py` | 项目配置的唯一解析入口，按需读取部署索引指向的配置 |
 | `runtime.py` | 通过 `Session` 统一组装公共依赖，每次命令复用一份 `ProjectSettings` 和一个 `Cluster` |
-| [images](../../src/cli/services/images.py) | `prepare_images` 核验节点镜像后更新商城锁，仅在需要 B2 时准备控制器镜像 |
-| [manifests](../../src/cli/services/manifests.py) | `render_manifest` 从同一份商城目录派生固定基线、目标对象和部署身份，不写集群 |
-| [state](../../src/cli/services/state.py) | `read_status` 和 `read_budget` 只读现场，区分控制权、操作阶段、配额、预留、请求与用量 |
-| [rollout](../../src/cli/services/rollout/) | `plan_deployment` 决定安装、重建、切换或复用，`apply_deployment` 复核计划并执行，`verify_deployment` 核验部署 |
-| [workloads](../../src/cli/services/workloads.py) | `scale_service` 保留伸缩触发证据，`stop_workloads` 保留数据，`reset_business_data` 校验卷并清理业务数据 |
+| [images](../../src/cli/services/images/) | `prepare_images` 先检查模式和依赖，再准备商城与所需的控制器镜像。包内封装 Docker、kind 导入及运行镜像核验 |
+| [manifests](../../src/cli/services/manifests.py) | `load_catalog` 校验商城目录，`render_manifest` 派生固定基线、目标对象和部署身份，不写集群 |
+| [state](../../src/cli/services/state.py) | `diagnostic_snapshot` 汇合现场与操作记录，`deployment_identity` 选择对应模式的身份字段，`read_budget` 核对资源预算 |
+| [rollout](../../src/cli/services/rollout/) | `plan_deployment` 决定安装、重建、切换或复用，`apply_deployment` 复核计划并执行，部署完成与独立验收共用 `verify_deployment` |
+| [workloads](../../src/cli/services/workloads.py) | `scale_service` 保留伸缩触发证据，`stop_workloads` 保留数据及未完成恢复的保护状态，`reset_business_data` 校验卷并清理业务数据 |
+| [acceptance](../../src/cli/services/acceptance.py) | 核对控制权、HPA 扩缩、B2、持久性和重启恢复。命令选择检查、管理进程并写证据 |
 | [views](../../src/cli/services/views.py) | `query_services`、`query_pods`、`query_events` 查询实时视图，只从显式指定的目录补充记录 |
 | [sampling](../../src/cli/services/sampling.py) | `start_sampling` 建立事件基线，`Sampler.sample` 维护单次运行内的指标差分、Pod UID 和事件去重 |
 | [load](../../src/cli/services/load.py) | `prepare_load` 校验计划并定位执行器，`LoadRun.run_next` 执行单窗，`LoadRun.summarize` 只读核验负载记录 |
-| [events](../../src/cli/services/events.py) | 转换 Kubernetes 事件、Pod 生命周期和控制器决策 |
 | [records](../../src/cli/services/records.py) | `summarize` 汇总一次运行的记录并写入摘要，不检索其他运行 |
 
 - `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。

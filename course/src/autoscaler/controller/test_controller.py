@@ -141,11 +141,11 @@ class ReconcileTest(unittest.TestCase):
 
 
 class ObserveCompatibilityTest(unittest.TestCase):
-    """JSONL 输出能被 T02 的 cli.services.events.controller_decisions 归一。"""
+    """验证观测模块能将控制器输出的 JSONL 日志转换为决策事件。"""
 
     def test_lines_parse_into_decision_events(self):
         try:
-            from cli.services.events import controller_decisions
+            from cli.services.shared.events import controller_decisions
         except ImportError:
             self.skipTest("course/src not on PYTHONPATH")
         class WindowMetrics(FakeMetrics):

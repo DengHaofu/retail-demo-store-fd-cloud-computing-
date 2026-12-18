@@ -11,7 +11,7 @@ from typing import TypedDict
 
 from lib.storage import iter_jsonl, write_json_atomic
 
-from .settings import REPO_ROOT
+from .shared.settings import REPO_ROOT
 
 
 class RunSummary(TypedDict):

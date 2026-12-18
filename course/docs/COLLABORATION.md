@@ -26,8 +26,8 @@
 | `course/src/autoscaler/`（core / ports / controller / adapters / api） | C：集群内控制器 | 经 `cli deploy autoscaler` 部署，只改目标副本数；`core`、`ports` 零依赖 |
 | `course/src/experiments/`（batch / manifest / continuity / analysis） | D：编排与统一执行 | 只经 subprocess 调 CLI，不 import `cli` / `autoscaler`，不直连集群或改副本 |
 | `course/src/lib/kubernetes/` | A：共用集群访问 | 不包含容量决策与模式切换流程 |
-| `course/src/cli/services/{settings,runtime,manifests,state}.py` | A：平台共享服务 | 不依赖命令流程，不管理锁或证据目录 |
-| `course/src/cli/services/{events,records}.py` | B：事件规则与记录服务 | 只做转换与汇总；不访问集群、不主动写记录文件（summarize 除外） |
+| `course/src/cli/services/{shared/settings,shared/resources,runtime,manifests,state}.py` | A：平台共享服务 | 不依赖命令流程，不管理锁或证据目录 |
+| `course/src/cli/services/{shared/events,records}.py` | B：事件规则与记录服务 | 只做转换与汇总；不访问集群、不主动写记录文件（summarize 除外） |
 | `course/src/lib/config/` | A：配置、契约校验与哈希 | 不含业务规则与实验参数 |
 | `course/src/lib/{metrics,storage}/` | B：指标访问与数据读写 | 不反向依赖控制器或脚本 |
 | `course/deploy/`（部署指针、商城 Kustomize 覆盖、锁文件、实验台组件与模式参数） | A | T03 只改伸缩相关字段 |
