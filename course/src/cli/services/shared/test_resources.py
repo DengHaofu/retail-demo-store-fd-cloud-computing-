@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
-from .resources import business_deployments, pod_ready, read_control_mode
+from .resources import business_deployments, endpoint_count, pod_fields, pod_ready, read_control_mode, replica_counts
 
 
 def _pod(*conditions):
@@ -33,6 +33,30 @@ class ResourceTests(unittest.TestCase):
             {'spec': {'scaleTargetRef': {'name': name}}} for name in targets]}
         cluster.workload_pods.return_value = [{}] if pods else []
         return cluster
+
+    def test_pod_fields_preserve_unknown_and_zero_usage(self):
+        pod = _pod({"type": "Ready", "status": "True"})
+        pod["metadata"].update(uid="u", deletionTimestamp="now")
+        pod["status"]["containerStatuses"] = [{"restartCount": 2}, {}, {"restartCount": 3}]
+        fields = pod_fields(pod, {})
+        self.assertEqual(fields, {"pod": "p", "uid": "u", "node": None, "phase": None,
+                                  "ready": True, "terminating": True, "restarts": 5,
+                                  "cpuMilli": None, "memoryMi": None})
+        measured = pod_fields(pod, {"p": {"cpuMilli": 0, "memoryMi": 0}})
+        self.assertEqual((measured["cpuMilli"], measured["memoryMi"]), (0, 0))
+
+    def test_missing_empty_and_ready_endpoints(self):
+        cluster = Mock()
+        cluster.get_optional.side_effect = [
+            None, {"subsets": [{"notReadyAddresses": [{}]}]}, {"subsets": [{"addresses": [{}]}, {"addresses": [{}, {}]}]},
+        ]
+        for expected in (None, 0, 3):
+            self.assertEqual(endpoint_count(cluster, "shop", "catalog"), expected)
+
+    def test_replica_defaults_and_explicit_zero(self):
+        self.assertEqual(replica_counts({"spec": {}}), {"desired": 1, "actual": 0, "ready": 0})
+        self.assertEqual(replica_counts({"spec": {"replicas": 0}, "status": {"replicas": 2, "readyReplicas": 1}}),
+                         {"desired": 0, "actual": 2, "ready": 1})
 
     def test_control_modes(self):
         for expected, args in (

@@ -145,6 +145,12 @@ class SampleBatchTest(unittest.TestCase):
             return {"items": self.events}
         return {"items": []}
 
+    def test_non_target_pod_keeps_unknown_counter_and_window(self):
+        row, = sampling._pod_rows([self.pod], {}, {}, {"pods": {}}, target=False)
+        for key in ("requestsValid", "requestsTotal", "windowRequests", "cpuMilli", "memoryMi"):
+            self.assertIsNone(row[key])
+        self.assertNotIn("requestsError", row)
+
     def test_baseline_failure_rejects_sampling(self):
         self.session.cluster.get.side_effect = RuntimeError("unavailable")
         with self.assertRaises(sampling.BaselineError):

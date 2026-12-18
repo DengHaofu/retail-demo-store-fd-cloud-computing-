@@ -13,7 +13,7 @@ from lib.kubernetes import KubernetesError, effective_requests, quantity
 from . import ServiceError
 from .runtime import DEFAULT_EXECUTOR, Session, utc_now
 from .shared import events as event_rules
-from .shared.resources import pod_ready
+from .shared.resources import endpoint_count, pod_fields, replica_counts
 
 FIRST_WINDOW_REASON = "first window: no previous sample"
 
@@ -162,25 +162,15 @@ def _build_events_baseline(get_events: Callable[[str], list[dict]], namespaces: 
 def _pod_rows(pods: list[dict], counters: dict, usage: dict, delta: Mapping, target: bool) -> list[dict]:
     pod_rows = []
     for pod in sorted(pods, key=lambda item: item["metadata"]["name"]):
-        metadata = pod["metadata"]
-        pstatus = pod.get("status", {})
-        uid = metadata["uid"]
+        fields = pod_fields(pod, usage)
+        uid = fields["uid"]
         entry = counters.get(uid, {})
-        pod_usage_entry = usage.get(metadata["name"])
         request = effective_requests(pod)
-        delta_value = (delta["pods"] or {}).get(uid)
         pod_rows.append({
-            "pod": metadata["name"], "uid": uid,
-            "node": pod.get("spec", {}).get("nodeName"),
-            "phase": pstatus.get("phase"), "ready": pod_ready(pod),
-            "terminating": bool(metadata.get("deletionTimestamp")),
-            "restarts": sum(int(c.get("restartCount", 0))
-                            for c in pstatus.get("containerStatuses", [])),
+            **fields,
             "requestsTotal": entry.get("requestsTotal"),
             "requestsValid": bool(entry.get("valid")) if target else None,
-            "windowRequests": delta_value,
-            "cpuMilli": pod_usage_entry["cpuMilli"] if pod_usage_entry else None,
-            "memoryMi": pod_usage_entry["memoryMi"] if pod_usage_entry else None,
+            "windowRequests": (delta["pods"] or {}).get(uid),
             "requestsCpuMilli": float(request["cpu"] * 1000),
             "requestsMemoryMi": float(request["memory"] / 1024**2),
         })
@@ -240,16 +230,14 @@ class Sampler:
         qps_valid = bool(counters) and bool(delta["valid"]) and not self._first and seconds > 0
         qps = float(delta["total"]) / seconds if qps_valid else None
         rows = _pod_rows(pods, counters, usage, delta, target)
-        endpoints = session.cluster.get_optional("endpoints", service, session.namespace)
-        status = deployment.get("status", {})
+        replicas = replica_counts(deployment)
+        replicas["desired"] = int(replicas["desired"])
         used = [usage[row["pod"]] for row in rows if row["pod"] in usage]
         return {
             "service": service, "target": target, "pods": rows,
             "window": _validity(rows, self._first, usage_error, target, qps_valid, bool(delta["partial"])),
-            "replicas": {"desired": int(deployment["spec"].get("replicas", 1)),
-                         "actual": status.get("replicas", 0), "ready": status.get("readyReplicas", 0)},
-            "endpoints": (sum(len(s.get("addresses", [])) for s in endpoints.get("subsets", []))
-                          if endpoints else None),
+            "replicas": replicas,
+            "endpoints": endpoint_count(session.cluster, session.namespace, service),
             "qps": {"value": qps, "unit": "requests/s", "valid": qps_valid},
             "cpu": {"requestsMilli": sum(row["requestsCpuMilli"] for row in rows),
                     "usageMilli": sum(p["cpuMilli"] for p in used) if used else None,

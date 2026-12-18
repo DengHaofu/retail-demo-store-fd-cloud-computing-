@@ -14,10 +14,10 @@ from lib.config import ConfigError
 
 from cli import output
 from cli.__main__ import build_parser, main
-from cli.commands.deploy import deploy, restore, scale, status, stop
+from cli.commands.deploy import deploy, status, workloads as workload_commands
 from cli.commands.load import runner
 from cli.commands.observe import sampler
-from cli.commands.query import events, pods, services
+from cli.commands.query import handlers as query
 from cli.services import images, manifests, rollout, workloads
 
 
@@ -33,13 +33,15 @@ class CliContractTest(unittest.TestCase):
     def mock_commands(self):
         """替换所有命令，防止分派错误时误操作集群。"""
         commands = {
-            "deploy": deploy, "status": status, "stop": stop, "restore": restore, "scale": scale,
-            "query services": services, "query pods": pods, "events": events,
-            "observe": sampler, "load run": runner,
+            "deploy": (deploy, "run"), "status": (status, "run"),
+            "stop": (workload_commands, "stop"), "restore": (workload_commands, "restore"),
+            "scale": (workload_commands, "scale"),
+            "query services": (query, "services"), "query pods": (query, "pods"), "events": (query, "events"),
+            "observe": (sampler, "run"), "load run": (runner, "run"),
         }
         return {
-            name: self.enterContext(mock.patch.object(module, "run", autospec=True))
-            for name, module in commands.items()
+            name: self.enterContext(mock.patch.object(module, function, autospec=True))
+            for name, (module, function) in commands.items()
         }
 
     def test_dispatch_and_runtime_error_contract(self):
@@ -101,7 +103,7 @@ class CliContractTest(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
 
     def mock_environment(self):
-        env = self.enterContext(mock.patch("cli.commands.deploy.DeployContext")).return_value
+        env = self.enterContext(mock.patch("cli.commands.deploy.context.DeployContext")).return_value
         env.docker_run.return_value = '[["driver-type","io.containerd.snapshotter.v1"]]'
         env.evidence_rel.return_value = "course/.evidence/test"
         env.state.return_value = {}
@@ -203,9 +205,30 @@ class CliContractTest(unittest.TestCase):
                     self.assertEqual(payload["error"]["code"], "runtime")
                     self.assertEqual(payload["error"]["message"], "kubeconfig missing (test)")
 
+    def test_query_handlers_keep_command_labels_and_observation_time(self):
+        for command, args, view in (
+            ("query services", [], "query_services"),
+            ("query pods", ["--service", "carts"], "query_pods"),
+            ("events", ["--since", "10m"], "query_events"),
+        ):
+            with (self.subTest(command=command), mock.patch.object(query, "Session") as session,
+                  mock.patch.object(query, "utc_now") as now,
+                  mock.patch.object(query.views, view, return_value={"items": []}) as fetch):
+                now.return_value.isoformat.return_value = "2026-12-18T00:00:00+00:00"
+                code, stdout = self.run_cli(*command.split(), *args)
+                session.assert_called_once_with()
+                self.assertIs(fetch.call_args.args[0], session.return_value)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(stdout), {
+                    "schemaVersion": 1, "command": command, "ok": True, "items": [],
+                    "observedAt": "2026-12-18T00:00:00+00:00",
+                })
+
     def test_events_bad_since_is_usage_error(self):
         """验证 events 将 --since 10d 视为用法错误，并返回退出码 2。"""
-        code, stdout = self.run_cli("events", "--since", "10d")
+        with mock.patch.object(query, "Session") as session:
+            code, stdout = self.run_cli("events", "--since", "10d")
+            session.assert_not_called()
         self.assertEqual(code, 2)
         payload = json.loads(stdout)
         self.assertFalse(payload["ok"])

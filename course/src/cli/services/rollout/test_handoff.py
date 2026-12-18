@@ -69,6 +69,32 @@ class HandoffTests(unittest.TestCase):
         execution.verify_deployment.return_value = {"mode": mode}
         return execution.apply_deployment(plan_deployment(spec_for(mode), actual), ops=self.ops)
 
+    def test_first_install_keeps_preflight_and_handoff_but_installs_once(self):
+        for mode in ("hpa", "autoscaler"):
+            with self.subTest(mode=mode):
+                self.events.clear()
+                execution.install_baseline.reset_mock()
+                execution.preflight.reset_mock()
+                self.cluster.apply.reset_mock()
+                self.switch(mode, current="missing")
+                self.assertEqual(self.events, ["reserve-fixed", "baseline", "fixed",
+                                               "stop", "reserve-" + mode, mode])
+                execution.install_baseline.assert_called_once()
+                self.assertEqual([c.kwargs.get("switching", False) for c in execution.preflight.call_args_list],
+                                 [False, True])
+                self.assertTrue(self.modes[mode].check.called)
+                self.assertTrue(self.cluster.apply.called)
+                self.assertTrue(all(c.kwargs["dry_run"] for c in self.cluster.apply.call_args_list))
+
+    def test_first_install_failure_reinstalls_and_verifies_fixed(self):
+        self.modes["hpa"].start.side_effect = ServiceError("HPA failed")
+        with self.assertRaisesRegex(ServiceError, "HPA failed"):
+            self.switch("hpa", current="missing")
+        self.assertEqual(self.events, ["reserve-fixed", "baseline", "fixed", "stop", "reserve-hpa",
+                                       "stop", "reserve-fixed", "baseline", "fixed"])
+        self.assertEqual(execution.verify_deployment.call_args.kwargs["target"], "fixed")
+        self.assertEqual(self.ops.record_phase.call_args.kwargs["lastSwitchFailure"]["recoveredMode"], "fixed")
+
     def test_stale_plan_and_lost_lease_block_first_write(self):
         plan = plan_deployment(spec_for("hpa"), Current("fixed", {}))
         execution.read_current.return_value = Current("autoscaler", {})

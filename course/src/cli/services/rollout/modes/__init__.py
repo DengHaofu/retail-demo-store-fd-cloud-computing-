@@ -9,7 +9,7 @@ from lib.kubernetes import Cluster, quantity
 from cli.services import OWNER, require
 from cli.services.images import ImageTools
 from cli.services.manifests import Bundle, reservation_replicas
-from cli.services.shared.resources import read_control_mode
+from cli.services.shared.resources import control_mode_from_resources, read_control_mode, read_control_resources
 
 
 @dataclass(frozen=True)
@@ -88,11 +88,13 @@ def reserve_fixed(control: Control) -> None:
 
 def assert_only_owner(control: Control, mode: str) -> dict:
     """断言目标模式是唯一控制方，返回现场快照。"""
-    actual = live_mode(control)
+    require(control.cluster.get_optional("namespace", control.namespace),
+            "Requested controller ownership not established: missing")
+    hpas, controller, controller_pods = read_control_resources(
+        control.cluster, control.namespace, control.control_ns, control.controller,
+    )
+    actual = control_mode_from_resources(hpas, controller, controller_pods, control.targets)
     require(actual == mode, f"Requested controller ownership not established: {actual}")
-    hpas = control.cluster.get("hpa", namespace=control.namespace)["items"]
-    controller = control.cluster.get_optional("deployment", control.controller, control.control_ns)
-    controller_pods = control.cluster.workload_pods("deployment", control.controller, namespace=control.control_ns) if controller else []
     if mode == "fixed":
         require(not hpas and not controller_pods and not (controller and controller["spec"].get("replicas", 0)),
                 "fixed mode must not have an active controller")

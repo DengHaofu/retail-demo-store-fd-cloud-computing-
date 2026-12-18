@@ -9,14 +9,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from cli.services import acceptance, probes
-from cli.services.shared.settings import REPO_ROOT
+from cli.services import acceptance, probes, require
+from cli.services.shared.settings import COURSE_ROOT, REPO_ROOT, SRC_ROOT
 from lib.storage import read_json
 
-from . import COURSE_ROOT, SRC_ROOT, DeployContext, require
-from . import deploy, restore as restore_module, scale, status
-from .probes import tools
-from .operations import live_mode, metrics_available
+from . import DeployContext, deploy, status, workloads
+from .operations import live_mode, metrics_available, probe_tools
 
 CHECKS = ("budget", "ownership", "shared", "persistence", "hpa-catalog",
           "hpa-carts", "restart", "restore")
@@ -25,7 +23,7 @@ OPTIONAL_CHECKS = ("restart-desktop", "autoscaler")
 
 
 def _data_empty(env: DeployContext) -> bool:
-    return acceptance.data_empty(probes.data_counts(tools(env)))
+    return acceptance.data_empty(probes.data_counts(probe_tools(env)))
 
 
 def check_budget(env: DeployContext) -> dict:
@@ -68,7 +66,7 @@ def check_ownership(env: DeployContext) -> dict:
 
 
 def check_shared(env: DeployContext) -> dict:
-    probe = tools(env)
+    probe = probe_tools(env)
     env.check_lease()
     return acceptance.check_shared_replicas(
         env.cluster, env.namespace, probes.seed(probe), check_write=env.check_lease,
@@ -80,7 +78,7 @@ def check_shared(env: DeployContext) -> dict:
 
 
 def check_persistence(env: DeployContext) -> dict:
-    return acceptance.verify_persistence(tools(env), env.catalog().restore_volumes)
+    return acceptance.verify_persistence(probe_tools(env), env.catalog().restore_volumes)
 
 
 def _run_load(env: DeployContext, label: str, args: list[str], tick: Callable[[], None]) -> tuple[int, str]:
@@ -107,7 +105,7 @@ def _run_load(env: DeployContext, label: str, args: list[str], tick: Callable[[]
 
 def check_hpa(env: DeployContext, service: str) -> dict:
     return acceptance.verify_hpa(
-        tools(env), env.settings, service, metrics_available=lambda: metrics_available(env),
+        probe_tools(env), env.settings, service, metrics_available=lambda: metrics_available(env),
         switch=lambda mode: deploy.switch(env, mode), sleep=time.sleep,
         script=Path(__file__).with_name("selfcheck_load.js").read_text(encoding="utf-8"),
         run_load=lambda label, args, tick: _run_load(env, label, args, tick),
@@ -116,25 +114,25 @@ def check_hpa(env: DeployContext, service: str) -> dict:
 
 def check_restart(env: DeployContext) -> dict:
     return acceptance.verify_restart(
-        tools(env), env.settings, env.catalog(), docker=env.docker_run,
+        probe_tools(env), env.settings, env.catalog(), docker=env.docker_run,
         validate_cluster=env.validate_cluster, metrics_available=lambda: metrics_available(env),
     )
 
 
 def check_restore(env: DeployContext) -> dict:
-    return acceptance.verify_restore(lambda: restore_module.restore_data(env))
+    return acceptance.verify_restore(lambda: workloads.restore_data(env))
 
 
 def _correct_budget(env: DeployContext) -> str:
     script = COURSE_ROOT / "skills/kind-cluster/scripts/kind_cluster.py"
-    config = env.cluster_config_path
+    config = env.settings.cluster_config_path
     require(script.is_file() and config.is_file(), "kind-cluster skill assets missing")
     return env.run_logged([sys.executable, "-B", str(script), "correct", "--config", str(config)], timeout=300)
 
 
 def check_restart_desktop(env: DeployContext) -> dict:
     # 写入测试数据时需要持锁。重启期间集群 API 不可用，因此先释放 Lease。
-    probe = tools(env)
+    probe = probe_tools(env)
     with env.mutation():
         require(live_mode(env) == "fixed", "restart-desktop requires a stable fixed mode")
         before = acceptance.prepare_desktop_restart(probe)
@@ -148,7 +146,8 @@ def check_restart_desktop(env: DeployContext) -> dict:
 def check_autoscaler(env: DeployContext) -> dict:
     return acceptance.verify_autoscaler(
         env.cluster, env.settings, live_mode=lambda: live_mode(env), verify=lambda: deploy.verify(env),
-        switch=lambda mode: deploy.switch(env, mode), scale=lambda service, count: scale.scale_service(env, service, count),
+        switch=lambda mode: deploy.switch(env, mode),
+        scale=lambda service, count: workloads.scale_service(env, service, count),
         check_write=env.check_lease,
     )
 
@@ -159,7 +158,7 @@ def _finalize(env: DeployContext) -> None:
         if live_mode(env) != "fixed":
             deploy.switch(env, "fixed")
         if not _data_empty(env):
-            restore_module.restore_data(env)
+            workloads.restore_data(env)
     except Exception as error:
         env.log(f"Acceptance finalization did not complete: {error}")
         raise
@@ -184,11 +183,11 @@ def check(env: DeployContext, names: list[str] | None = None) -> dict:
         outcome = check_restart_desktop(env)
         with env.mutation():
             if not _data_empty(env):
-                restore_module.restore_data(env)
+                workloads.restore_data(env)
             deploy.verify(env)
         result = {"passed": True, "checks": {"restart-desktop": outcome},
                   "finalState": deploy.verify(env),
-                  "finalDataCounts": probes.data_counts(tools(env)),
+                  "finalDataCounts": probes.data_counts(probe_tools(env)),
                   "dependencies": {"B2": "optional: status --check --checks autoscaler",
                                    "S0": "awaiting T05 capacity calibration and parameter freeze"},
                   "scope": "T01 platform acceptance only; no formal experiment number assigned."}
@@ -241,7 +240,7 @@ def check(env: DeployContext, names: list[str] | None = None) -> dict:
         verification = deploy.verify(env)
         return {"passed": all(value["passed"] for value in outcomes.values()),
                 "checks": outcomes, "finalState": verification,
-                "finalDataCounts": probes.data_counts(tools(env)),
+                "finalDataCounts": probes.data_counts(probe_tools(env)),
                 "dependencies": {"B2": "optional: status --check --checks autoscaler",
                                  "S0": "awaiting T05 capacity calibration and parameter freeze"},
                 "scope": "T01 platform acceptance only; no formal experiment number assigned."}

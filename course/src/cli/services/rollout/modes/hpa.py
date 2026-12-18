@@ -18,12 +18,6 @@ def check(control: Control) -> Mapping[str, object]:
 def start(control: Control) -> Mapping[str, object]:
     control.check_lease()
     check(control)
-    fixed = control.params("fixed")["replicas"]
-    for name in control.targets:
-        control.check_lease()
-        control.cluster.scale("deployment", name, int(fixed[name]), namespace=control.namespace)
-    for name in control.targets:
-        control.cluster.wait_workload("deployment", name, namespace=control.namespace)
     control.check_lease()
     control.cluster.apply(control.hpas, dry_run=False)
 

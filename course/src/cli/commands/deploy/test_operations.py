@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 from cli.services import probes
 
-from . import probes as command
+from .operations import probe_tools
 
 
 class ProbeAdapterTest(unittest.TestCase):
@@ -14,4 +14,4 @@ class ProbeAdapterTest(unittest.TestCase):
             cluster=env.cluster, namespace=env.namespace, forward=env.forward,
             save=env.save, write_text=env.write_text, check_lease=env.check_lease,
         )
-        self.assertEqual(command.tools(env), tools)
+        self.assertEqual(probe_tools(env), tools)

@@ -1,7 +1,7 @@
 """识别商城业务负载，判断 Pod 是否就绪以及当前由谁控制副本数。"""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from lib.kubernetes import Cluster
 
@@ -16,6 +16,36 @@ def pod_ready(pod) -> bool:
     """检查 Pod 的 Ready 条件是否为 True。"""
     return any(condition.get("type") == "Ready" and condition.get("status") == "True"
                for condition in pod.get("status", {}).get("conditions", []))
+
+
+def pod_fields(pod: Mapping, usage: Mapping) -> dict:
+    """查询和采样共用的 Pod 字段。缺少资源用量时保留空值。"""
+    metadata = pod["metadata"]
+    status = pod.get("status", {})
+    measured = usage.get(metadata["name"])
+    return {
+        "pod": metadata["name"], "uid": metadata["uid"], "node": pod.get("spec", {}).get("nodeName"),
+        "phase": status.get("phase"), "ready": pod_ready(pod),
+        "terminating": bool(metadata.get("deletionTimestamp")),
+        "restarts": sum(int(c.get("restartCount", 0)) for c in status.get("containerStatuses", [])),
+        "cpuMilli": measured["cpuMilli"] if measured else None,
+        "memoryMi": measured["memoryMi"] if measured else None,
+    }
+
+
+def endpoint_count(cluster: Cluster, namespace: str, service: str) -> int | None:
+    """区分 Endpoints 对象缺失和存在但没有就绪地址。"""
+    obj = cluster.get_optional("endpoints", service, namespace)
+    if not obj:
+        return None
+    return sum(len(subset.get("addresses", [])) for subset in obj.get("subsets", []))
+
+
+def replica_counts(workload: Mapping) -> dict[str, int]:
+    """商城 Deployment 和 StatefulSet 的期望、实际及就绪副本数。"""
+    status = workload.get("status", {})
+    return {"desired": workload["spec"].get("replicas", 1),
+            "actual": status.get("replicas", 0), "ready": status.get("readyReplicas", 0)}
 
 
 def business_deployments(cluster, namespace: str) -> list[dict]:

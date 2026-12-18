@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cli import output
-from cli.commands.deploy import MODES, deploy, restore, scale, status, stop
+from cli.commands.deploy import MODES, deploy, status, workloads
 from cli.commands.load import runner as load_runner
 from cli.commands.observe import sampler
-from cli.commands.query import events, pods, services
+from cli.commands.query import handlers as query
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     stop_parser = commands.add_parser("stop", help="停止控制方并把业务副本缩到 0")
-    stop_parser.set_defaults(handler=lambda args: output.success("stop", stop.run()))
+    stop_parser.set_defaults(handler=lambda args: output.success("stop", workloads.stop()))
 
     status_parser = commands.add_parser("status", help="查看当前模式、副本与指标")
     status_parser.add_argument("--check", action="store_true",
@@ -52,14 +52,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     restore_parser = commands.add_parser("restore", help="清空业务数据并回到 fixed")
-    restore_parser.set_defaults(handler=lambda args: output.success("restore", restore.run()))
+    restore_parser.set_defaults(handler=lambda args: output.success("restore", workloads.restore()))
 
     scale_parser = commands.add_parser("scale", help="仅 fixed 模式下调整单服务副本")
     scale_parser.add_argument("--service", required=True, help="已登记的业务服务名")
     scale_parser.add_argument("--replicas", required=True, type=int, help="目标副本数")
     scale_parser.set_defaults(
         handler=lambda args: output.success(
-            "scale", scale.run(service=args.service, replicas=args.replicas)
+            "scale", workloads.scale(service=args.service, replicas=args.replicas)
         )
     )
 
@@ -73,11 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="记录目录；可重复；不给则 window=null（不跨 run 取数）"
     )
     services_parser.set_defaults(
-        handler=lambda args: services.run(records_dirs=args.records_dir)
+        handler=lambda args: query.services(records_dirs=args.records_dir)
     )
     pods_parser = query_commands.add_parser("pods", help="某服务的 Pod 明细")
     pods_parser.add_argument("--service", required=True, help="服务名")
-    pods_parser.set_defaults(handler=lambda args: pods.run(service=args.service))
+    pods_parser.set_defaults(handler=lambda args: query.pods(service=args.service))
 
     events_parser = commands.add_parser("events", help="事件流查询")
     events_parser.add_argument("--since", help="时间窗口，例如 10m")
@@ -87,8 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="记录目录；可重复；不给则只看集群实时事件"
     )
     events_parser.set_defaults(
-        handler=lambda args: events.run(since=args.since, service=args.service,
-                                        records_dirs=args.records_dir)
+        handler=lambda args: query.events(since=args.since, service=args.service,
+                                          records_dirs=args.records_dir)
     )
 
     observe_parser = commands.add_parser("observe", help="前台采样并写记录")

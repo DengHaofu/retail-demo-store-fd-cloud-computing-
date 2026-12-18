@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 from cli.services import ServiceError as DeploymentError
 from cli.services.manifests import hpa_objects, reservation_replicas
-from .modes import fixed, hpa
+from .modes import assert_only_owner, fixed, hpa
 
 
 class FakeEnvironment:
@@ -26,6 +26,39 @@ class FakeEnvironment:
 
     def params(self, mode):
         return self._params[mode]
+
+
+class OwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.control = FakeEnvironment()
+        self.control.controller = "b2"
+        self.cluster = self.control.cluster = Mock()
+        self.cluster.get.return_value = {"items": []}
+        self.cluster.get_optional.side_effect = [{"metadata": {}}, {"spec": {"replicas": 1}}]
+        self.cluster.workload_pods.return_value = [{"metadata": {"uid": "pod-1"}}]
+
+    def test_single_read_for_mode_assertions_and_output(self):
+        result = assert_only_owner(self.control, "autoscaler")
+        self.assertEqual(result, {"mode": "autoscaler", "hpas": [],
+                                  "controllerReplicas": 1, "controllerPods": ["pod-1"]})
+        self.cluster.get.assert_called_once_with("hpa", namespace="retail-dev")
+        self.assertEqual(self.cluster.get_optional.call_count, 2)
+        self.cluster.workload_pods.assert_called_once_with("deployment", "b2", namespace="retail-control")
+
+    def test_missing_namespace_never_counts_as_fixed(self):
+        self.cluster.get_optional.side_effect = [None]
+        with self.assertRaisesRegex(DeploymentError, "missing"):
+            assert_only_owner(self.control, "fixed")
+        self.cluster.get.assert_not_called()
+        self.cluster.workload_pods.assert_not_called()
+
+    def test_unexpected_hpa_target_rejected_before_reporting_ownership(self):
+        self.cluster.get_optional.side_effect = [{"metadata": {}}, None]
+        self.cluster.get.return_value = {"items": [
+            {"spec": {"scaleTargetRef": {"name": name}}} for name in ("catalog", "unexpected")
+        ]}
+        with self.assertRaisesRegex(DeploymentError, "CONFLICT"):
+            assert_only_owner(self.control, "hpa")
 
 
 class HpaObjectsTest(unittest.TestCase):
