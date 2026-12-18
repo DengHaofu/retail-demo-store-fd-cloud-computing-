@@ -22,4 +22,4 @@ python -B -m cli observe --records-dir ../.evidence/experiments/E01/records --du
 | `events.jsonl` | 事件发生时 | 伸缩触发、Pod 生命周期、控制器决策和异常 |
 | `summary.json` | 正常收尾时 | 记录条数、时间范围、无效服务窗口和事件类别 |
 
-首轮采样缺少差分基线，后续窗口也可能因指标缺失或计数异常而无效。读取时同时检查 `window.valid`、`partial` 和 `reason`，保留缺失值。事件转换由 `cli.services.events` 负责，收尾汇总由 `cli.services.records` 负责。
+首轮采样缺少差分基线，后续窗口也可能因指标缺失或计数异常而无效。读取时同时检查 `window.valid`、`partial` 和 `reason`，保留缺失值。事件转换由 `cli.services.shared.events` 负责，收尾汇总由 `cli.services.records` 负责。
