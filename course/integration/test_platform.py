@@ -191,8 +191,24 @@ class PlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ServiceError, "evidence path"):
             self.env.reject_missing()
 
-    def test_status_health_alone_does_not_prove_deployment_identity(self):
-        payload = {"command": "status", "schemaVersion": 1, "ok": True, "passed": True,
+    def test_check_is_read_only_and_does_not_restore_write_authority(self):
+        self.env._blocked = True
+        payload = {"command": "check", "schemaVersion": 1, "ok": True, "passed": True}
+        self.reply(payload)
+        self.assertEqual(self.env.cli("check"), payload)
+        self.assertEqual(self.run.call_args.args[0][1:], ["-B", "-m", "cli", "check"])
+        self.lease.acquire.assert_not_called()
+        with self.assertRaisesRegex(ServiceError, "authority"):
+            self.env.cli("deploy", "fixed")
+        self.run.assert_called_once()
+
+    def test_check_rejects_status_response(self):
+        self.reply({"command": "status", "schemaVersion": 1, "ok": True})
+        with self.assertRaisesRegex(ServiceError, "Invalid CLI response for check"):
+            self.env.cli("check")
+
+    def test_health_check_alone_does_not_prove_deployment_identity(self):
+        payload = {"command": "check", "schemaVersion": 1, "ok": True, "passed": True,
                    "checks": {"storage": {"passed": True}}, "mode": "fixed",
                    "recordedState": {"mode": "fixed", "phase": "ready", "manifestSha256": "wrong"}}
         self.reply(payload)
@@ -206,7 +222,7 @@ class PlatformTests(unittest.TestCase):
         with (patch.object(platform.images, "check_image_store"),
               patch.object(platform.rollout, "verify_deployment") as verify):
             for mode, phase in (("fixed", "stopped"), ("fixed", "switching"), ("autoscaler", "ready")):
-                payload = {"command": "status", "schemaVersion": 1, "ok": True, "passed": True,
+                payload = {"command": "check", "schemaVersion": 1, "ok": True, "passed": True,
                            "checks": {"storage": {"passed": True}}, "mode": mode,
                            "recordedState": {"mode": mode, "phase": phase}}
                 self.reply(payload)

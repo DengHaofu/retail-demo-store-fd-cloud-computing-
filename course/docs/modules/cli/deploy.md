@@ -13,13 +13,13 @@
 | `python -m cli scale --service <名> --replicas <n>` | 调整单个已登记服务，等待就绪。仅限 fixed、无 HPA 和控制器，且不与部署并发 | JSON、触发消息与证据 |
 | `python -m cli stop` | 先停控制方，再把业务与后端副本缩到 0。保留 PVC、PV、namespace 与数据 | JSON、状态 |
 | `python -m cli restore` | **清空已登记卷内的业务数据**，回到 fixed 模式 | JSON |
-| `python -m cli status --check` | 只读核验商城当前是否就绪 | JSON、现场快照与逐项检查结果 |
+| `python -m cli check` | 只读核验商城当前是否就绪 | JSON、现场快照与逐项检查结果 |
 
 以下两个入口都只读集群，不获取操作锁、不检查宿主镜像存储。诊断证据仍保存在本地。
 
 ```powershell
 python -B -m cli status
-python -B -m cli status --check
+python -B -m cli check
 ```
 
 下列操作会改动集群，每行是独立示例。`deploy fixed` 停止自动伸缩并应用固定基线，`stop` 还会停止业务。删除集群使用 kind-cluster 的清理流程。
@@ -36,11 +36,11 @@ python -B -m cli stop
 
 `status` 成功表示可以取得诊断数据。即使业务命名空间缺失、平台停机或资源预算超限，也能查看相应状态。预算超限时报告含 `passed=false` 和 `reason`。部署仍会拒绝超预算。
 
-`status --check` 在同一轮快照上核对节点、当前控制方与操作阶段、工作负载、PVC、业务 Service 的就绪地址、资源预算和指标。命名空间缺失时只报告节点和控制方。固定模式允许缺指标并给出告警，自动模式还要求指标和对应控制器正常。伸缩后按现场期望副本判断，必需服务为零副本时判为未就绪。副本是否符合固定基线由部署流程另行核验。
+`check` 在同一轮快照上核对节点、当前控制方与操作阶段、工作负载、PVC、业务 Service 的就绪地址、资源预算和指标。命名空间缺失时只报告节点和控制方。固定模式允许缺指标并给出告警，自动模式还要求指标和对应控制器正常。伸缩后按现场期望副本判断，必需服务为零副本时判为未就绪。副本是否符合固定基线由部署流程另行核验。
 
 - 就绪返回 0，保留实际 `mode`，附 `passed` 和 `checks`。每项包含 `passed`，失败或告警时附 `reason` 或 `warning`。
 - 未就绪或读取失败返回 1。沿 `error.evidence` 查看已保存的 `snapshot.json` 和 `checks.json`。快照本身无法读取时查看失败信息和命令日志。
-- 旧 `--checks` 参数返回 2 并提示迁移。以前只根据 `status --check` 退出码判定验收通过的脚本，也要切换到[独立集成测试](../../../integration/README.md)并核对报告中的实际完成项。
+- 旧 `status --check` 和 `status --checks` 均在参数解析时返回 2。只读就绪核验改用 `cli check`，成功和失败响应中的 `command` 均为 `check`。需要验证真实场景的脚本请改用[独立集成测试](../../../integration/README.md)，核对报告中的实际完成项。
 
 ## 模式与部署身份
 

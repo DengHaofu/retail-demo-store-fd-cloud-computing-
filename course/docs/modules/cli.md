@@ -50,7 +50,7 @@ flowchart TB
 | [records](../../src/cli/services/records.py) | `summarize` 汇总一次运行的记录并写入摘要，不检索其他运行 |
 
 - `query`、`events`、`observe` 和 `load run` 直接使用 `Session()`。首次访问命名空间时只读取 overlay 中的 `namespace` 并缓存结果，无需渲染清单、创建部署证据目录或获取操作锁。观测和压测仍按参数写入运行记录。
-- 部署命令组由 [DeployContext](../../src/cli/commands/deploy/context.py) 持有本次命令的 `Session`，命令直接从 `settings` 读取配置，从 `catalog()` 获取缓存的商城目录。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。`status` 和 `status --check` 都保留本地证据。只有变更操作需要获取锁。
+- 部署命令组由 [DeployContext](../../src/cli/commands/deploy/context.py) 持有本次命令的 `Session`，命令直接从 `settings` 读取配置，从 `catalog()` 获取缓存的商城目录。会话校验完整部署配置，客户端将命令跟踪信息交给 `DeployContext` 记录。部署侧从渲染并校验过的 `Catalog` 取得命名空间，管理证据、操作锁和执行状态。`status` 和 `check` 都保留本地证据。只有变更操作需要获取锁。
 
 ## 输出与退出码
 

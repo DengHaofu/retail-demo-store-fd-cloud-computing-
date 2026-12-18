@@ -33,7 +33,7 @@ class ImageStoreTests(unittest.TestCase):
 
     def test_diagnostics_and_stop_do_not_require_containerd(self):
         with patch('cli.commands.deploy.context.DeployContext') as factory:
-            for command in ('status', 'status-check', 'stop'):
+            for command in ('status', 'check', 'stop'):
                 self.assertTrue(command_run(command, lambda env: True))
             factory.return_value.docker_run.assert_not_called()
 

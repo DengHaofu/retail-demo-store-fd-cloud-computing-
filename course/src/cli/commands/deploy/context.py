@@ -32,7 +32,7 @@ def command_run(command: str, function):
     env = DeployContext(command)
     try:
         # 在获取 Lease 前检查镜像存储。即使旧环境未满足镜像要求，也应能查看状态和停机。
-        if command not in ("status", "status-check", "stop"):
+        if command not in ("status", "check", "stop"):
             images.check_image_store(env.docker_run)
         result = function(env)
         if isinstance(result, dict):

@@ -33,7 +33,7 @@ class CliContractTest(unittest.TestCase):
     def mock_commands(self):
         """替换所有命令，防止分派错误时误操作集群。"""
         commands = {
-            "deploy": (deploy, "run"), "status": (status, "run"),
+            "deploy": (deploy, "run"), "status": (status, "status"), "check": (status, "check"),
             "stop": (workload_commands, "stop"), "restore": (workload_commands, "restore"),
             "scale": (workload_commands, "scale"),
             "query services": (query, "services"), "query pods": (query, "pods"), "events": (query, "events"),
@@ -56,8 +56,8 @@ class CliContractTest(unittest.TestCase):
             ("deploy", "fixed", dict(mode="fixed", smoke=False)),
             ("deploy", "hpa --smoke", dict(mode="hpa", smoke=True)),
             ("deploy", "autoscaler", dict(mode="autoscaler", smoke=False)),
-            ("status", "", dict(check=False)),
-            ("status", "--check", dict(check=True)),
+            ("status", "", {}),
+            ("check", "", {}),
             ("stop", "", {}),
             ("restore", "", {}),
             ("scale", "--service carts --replicas 0", dict(service="carts", replicas=0)),
@@ -87,7 +87,8 @@ class CliContractTest(unittest.TestCase):
         parser = build_parser()
         for line in (
             "", "unknown", "deploy B0", "deploy other", "deploy --mode hpa", "deploy hpa fixed",
-            "status --checks", "stop --force", "restore --smoke", "scale", "scale --service carts",
+            "status --checks", "check --checks budget", "check --check", "stop --force", "restore --smoke",
+            "scale", "scale --service carts",
             "scale --replicas 2", "scale --service carts --replicas abc", "query", "query pods",
             "query events", "query services --records-dir", "events --since", "observe",
             "observe --records-dir a --duration abc", "load", "load run --plan p.json",
@@ -98,22 +99,30 @@ class CliContractTest(unittest.TestCase):
                     parser.parse_args(line.split())
                 self.assertEqual(caught.exception.code, 2)
 
-    def test_removed_checks_point_to_integration_before_creating_session(self):
+    def test_removed_status_options_explain_both_replacements_before_creating_session(self):
         with mock.patch("cli.commands.deploy.context.DeployContext") as context:
-            for args in ("--checks", "--checks budget", "--check --checks shared,persistence",
+            for args in ("--check", "--checks", "--checks budget", "--check --checks shared,persistence",
                          "--checks=autoscaler", "--check --checks restart-desktop"):
                 with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
                     with self.assertRaises(SystemExit) as caught:
                         main(["status", *args.split()])
                     self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("python -m cli check", err.getvalue())
                     self.assertIn("integration.runner --cases", err.getvalue())
             context.assert_not_called()
 
-    def test_status_help_only_describes_read_only_check(self):
-        with contextlib.redirect_stdout(io.StringIO()) as stream, self.assertRaises(SystemExit):
-            main(["status", "--help"])
-        self.assertIn("只读", stream.getvalue())
-        self.assertNotIn("--checks", stream.getvalue())
+    def test_help_separates_status_and_check(self):
+        for name in ("status", "check"):
+            with self.subTest(command=name), contextlib.redirect_stdout(io.StringIO()) as stream:
+                with self.assertRaises(SystemExit) as caught:
+                    main([name, "--help"])
+                self.assertEqual(caught.exception.code, 0)
+                self.assertNotIn("--check", stream.getvalue())
+                if name == "check":
+                    self.assertIn("只读", stream.getvalue())
+                    self.assertIn("未就绪", stream.getvalue())
+                else:
+                    self.assertIn("python -m cli check", stream.getvalue())
 
     def mock_environment(self):
         env = self.enterContext(mock.patch("cli.commands.deploy.context.DeployContext")).return_value
@@ -199,6 +208,7 @@ class CliContractTest(unittest.TestCase):
         cases = (
             ("deploy", "hpa"),
             ("status",),
+            ("check",),
             ("query", "services"),
             ("query", "pods", "--service", "carts"),
             ("events", "--since", "10m"),

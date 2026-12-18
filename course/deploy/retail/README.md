@@ -126,7 +126,7 @@ python -B -m cli restore
 
 ## 平台验收
 
-从 `course/src` 执行 `python -B -m cli status --check` 可只读核对当前环境，具体返回值见[部署命令说明](../../docs/modules/cli/deploy.md#状态与就绪)。
+从 `course/src` 执行 `python -B -m cli check` 可只读核对当前环境，具体返回值见[部署命令说明](../../docs/modules/cli/deploy.md#状态与就绪)。
 
 真实验收使用[独立集成测试](../../integration/README.md)。切换旧脚本时请核对报告覆盖的场景。节点重启会影响整个集群，恢复场景会清空测试数据，必须按排期在独立开发环境中执行。
 
@@ -154,7 +154,7 @@ Docker Desktop 重启后的手动恢复流程：`docker desktop start` → 若 k
 
 - 每次运行在 `course/.evidence/retail/<UTC>-<command>/` 留下独立证据；失败现场不覆盖，原集群验收证据保持原位置。
 - `--smoke` 是一次真实业务调用与数据库核验，支付/配送为模拟；不构成压测、扩缩容或正式对照实验。
-- `status` 和 `status --check` 都只读集群。集成测试结果单独归档。
+- `status` 和 `check` 都只读集群。集成测试结果单独归档。
 - `course/.evidence/` 与 `course/.local/` 不入库；正式实验记录由 D 在 `course/docs/experiments/` 归档。
 - T01 自有功能验收、真实 B2 联调、S0 参数冻结、16GB 宿主机复现分别登记，不能以任一项替代其他项。
 - 离线测试：命令与放置规则见[代码空间](../../src/README.md)附录 B（`unittest discover`，测试与被测模块同包），不在此重复。

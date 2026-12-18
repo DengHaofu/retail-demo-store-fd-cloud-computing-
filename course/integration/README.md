@@ -1,8 +1,8 @@
 # T01 平台集成测试
 
-从[课程索引](../docs/index.md)进入。日常排查使用 [CLI 的只读状态核验](../docs/modules/cli/deploy.md#状态与就绪)。本目录验证平台在真实操作前后的行为，场景会改动集群。
+从[课程索引](../docs/index.md)进入。日常排查用 `cli status` 查看快照，用 `cli check` [只读核验当前环境是否就绪](../docs/modules/cli/deploy.md#状态与就绪)。本目录验证平台在真实操作前后的行为，场景会改动集群。
 
-旧脚本中的 `cli status --check --checks ...` 已停用。即使只用了旧的 `cli status --check`，也要迁移到 `integration.runner` 并核对场景覆盖。单次就绪不能证明真实扩缩容或重启恢复。
+旧版 `cli status --check` 和 `--checks` 已停用。需要核验就绪的脚本改用 `cli check`，读取返回值中的 `command=check` 和 `checks`。原先执行平台验收的脚本改用 `integration.runner` 并核对场景覆盖。单次就绪不能证明真实扩缩容或重启恢复。
 
 ## 运行前
 

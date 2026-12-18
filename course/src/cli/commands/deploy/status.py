@@ -1,4 +1,4 @@
-"""查询平台状态和预算，可选只读核验。两种入口均不获取操作锁。"""
+"""status 查询平台快照，check 核验运行就绪情况。两条命令均不获取操作锁。"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -40,22 +40,32 @@ def budget_snapshot(env: DeployContext, *, usage: dict | None = None) -> dict:
     return dict(report)
 
 
-def run(*, check: bool = False) -> dict:
-    return command_run("status-check" if check else "status", lambda env: _run(env, check=check))
+def status() -> dict:
+    return command_run("status", _status)
 
 
-def _run(env: DeployContext, *, check: bool) -> dict:
-    try:
-        current = snapshot(env)
-    except Exception as error:
-        if check:
-            env.save("checks", {"snapshot": {"passed": False, "reason": str(error)}})
-        raise
+def check() -> dict:
+    return command_run("check", _check)
+
+
+def _snapshot_with_evidence(env: DeployContext) -> dict:
+    current = snapshot(env)
     env.save("snapshot", current)
-    installed = current["mode"] != "missing"
-    if not check:
-        budget = budget_snapshot(env, usage=current["controlUsage"]) if installed else None
-        return {**current, "budget": budget}
+    return current
+
+
+def _status(env: DeployContext) -> dict:
+    current = _snapshot_with_evidence(env)
+    budget = None if current["mode"] == "missing" else budget_snapshot(env, usage=current["controlUsage"])
+    return {**current, "budget": budget}
+
+
+def _check(env: DeployContext) -> dict:
+    try:
+        current = _snapshot_with_evidence(env)
+    except Exception as error:
+        env.save("checks", {"snapshot": {"passed": False, "reason": str(error)}})
+        raise
 
     errors: dict[str, str] = {}
 
@@ -73,7 +83,7 @@ def _run(env: DeployContext, *, check: bool) -> dict:
     claims = {}
     endpoints = {}
     metrics = False
-    if installed:
+    if current["mode"] != "missing":
         budget = read("budget", lambda: budget_snapshot(env, usage=current["controlUsage"]))
         pvcs = read("storage", lambda: env.cluster.get("pvc", namespace=env.namespace)["items"])
         for pvc in pvcs or []:

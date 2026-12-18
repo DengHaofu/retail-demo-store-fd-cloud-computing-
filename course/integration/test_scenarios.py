@@ -44,7 +44,11 @@ class ScenarioTest(unittest.TestCase):
         if command == "deploy":
             self.mode, = args
             return {"mode": self.mode, "verification": {"passed": True}}
+        if command == "check":
+            self.assertEqual(args, ())
+            return {"command": "check", "passed": True}
         if command == "status":
+            self.assertEqual(args, ())
             return {
                 "mode": self.mode, "budget": {"passed": True, "memoryMi": 30},
                 "recordedState": {"mode": self.mode, "phase": "ready", "controllerConfigSha256": "cfg",
@@ -134,7 +138,7 @@ class PlatformChecks(ScenarioTest):
             for service, count in (("catalog", 2), ("carts", 2), ("checkout", 2),
                                    ("checkout", 1), ("carts", 3), ("catalog", 1))
         ])
-        self.env.cli.assert_any_call("status", "--check")
+        self.env.cli.assert_any_call("check")
 
     def test_shared_check_stops_after_lease_loss_even_during_cleanup(self):
         def lose_lease(command, *args):

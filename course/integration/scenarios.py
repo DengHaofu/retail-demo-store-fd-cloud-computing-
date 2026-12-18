@@ -144,7 +144,7 @@ def check_shared(env: Platform) -> dict:
                 cleanup.enter_context(_cleanup(f"Cannot restore {service}",
                                                lambda s=service, n=initial: resize(s, n)))
                 resize(service, 2)
-        env.cli("status", "--check")
+        env.cli("check")
         with env.mutation():
             return _verify_shared(env, fixture)
 

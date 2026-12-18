@@ -47,12 +47,12 @@ class StatusCommandTests(unittest.TestCase):
             "pods": [], "nodeResources": [],
         }
 
-    def run_status(self, *args, expected=0):
+    def run_command(self, command, expected=0):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            code = main(["status", *args])
+            code = main([command])
         result = json.loads(out.getvalue())
         self.assertEqual(code, expected, result)
-        self.assertEqual(result["command"], "status")
+        self.assertEqual(result["command"], command)
         self.assertEqual(result["ok"], expected == 0)
         if expected:
             self.assertEqual(result["error"]["evidence"], self.env.evidence_rel())
@@ -68,18 +68,18 @@ class StatusCommandTests(unittest.TestCase):
 
     def test_missing_namespace_is_diagnostic_but_not_ready(self):
         del self.objects["namespace"]
-        current = self.run_status()
+        current = self.run_command("status")
         self.assertEqual(current["mode"], "missing")
         self.assertIsNone(current["budget"])
         self.assertNotIn("checks", current)
         self.env.validate_cluster.assert_not_called()
-        self.run_status("--check", expected=1)
+        self.run_command("check", expected=1)
         self.assertFalse(self.evidence["checks"]["ownership"]["passed"])
         self.env.state.assert_not_called()
         self.cluster.read_resources.assert_not_called()
 
     def test_success_returns_snapshot_and_checks_without_repeating_observations(self):
-        result = self.run_status("--check")
+        result = self.run_command("check")
         self.assertEqual(result["mode"], "fixed")
         self.assertEqual(result["version"], "recorded")
         self.assertTrue(result["passed"])
@@ -93,22 +93,22 @@ class StatusCommandTests(unittest.TestCase):
 
     def test_over_budget_reports_numbers_and_only_fails_in_check_mode(self):
         self.objects["resourcequota"]["spec"]["hard"]["requests.cpu"] = "5"
-        current = self.run_status()
+        current = self.run_command("status")
         self.assertFalse(current["budget"]["passed"])
         self.assertEqual(current["budget"]["businessQuota"]["requests.cpu"], "5")
         self.env.validate_cluster.assert_not_called()
         self.assertNotIn("checks", self.evidence)
-        self.run_status("--check", expected=1)
+        self.run_command("check", expected=1)
         self.assertIn("cpu", self.evidence["checks"]["budget"]["reason"])
         self.assertEqual(self.evidence["snapshot"]["mode"], "fixed")
 
     def test_unreadable_metrics_are_distinct_from_absent_and_required_by_hpa(self):
         self.cluster.apiservice.return_value = None
-        fixed = self.run_status("--check")
+        fixed = self.run_command("check")
         self.assertIs(fixed["metricsApiInstalled"], False)
         self.assertNotIn("metricsApiError", fixed)
         self.cluster.apiservice.side_effect = KubernetesError("Metrics API lookup failed")
-        fixed = self.run_status("--check")
+        fixed = self.run_command("check")
         self.assertIsNone(fixed["metricsApiInstalled"])
         self.assertEqual(fixed["metricsApiError"], "Metrics API lookup failed")
         self.assertEqual(fixed["checks"]["metrics"]["warning"], fixed["metricsApiError"])
@@ -118,7 +118,7 @@ class StatusCommandTests(unittest.TestCase):
             "status": {"desiredReplicas": 2, "conditions": [
                 {"type": name, "status": "True"} for name in ("ScalingActive", "AbleToScale")]}
         }]
-        self.run_status("--check", expected=1)
+        self.run_command("check", expected=1)
         checks = self.evidence["checks"]
         self.assertTrue(checks["controller"]["passed"])
         self.assertEqual(checks["metrics"], {"passed": False, "reason": fixed["metricsApiError"]})
@@ -128,7 +128,7 @@ class StatusCommandTests(unittest.TestCase):
         self.cluster.read_resources.side_effect = TimeoutError("budget timeout")
         self.objects["endpoints"] = {"subsets": []}
         self.objects["pvc"]["items"][0]["metadata"]["deletionTimestamp"] = "now"
-        result = self.run_status("--check", expected=1)
+        result = self.run_command("check", expected=1)
         self.assertEqual(result["error"]["code"], "runtime")
         checks = self.evidence["checks"]
         self.assertEqual(checks["cluster"]["reason"], "node not ready")
@@ -141,7 +141,7 @@ class StatusCommandTests(unittest.TestCase):
 
     def test_snapshot_failure_has_a_separate_check_record(self):
         self.cluster.get.side_effect = TimeoutError("snapshot timeout")
-        self.run_status("--check", expected=1)
+        self.run_command("check", expected=1)
         self.assertEqual(self.evidence["checks"]["snapshot"], {"passed": False, "reason": "snapshot timeout"})
 
 

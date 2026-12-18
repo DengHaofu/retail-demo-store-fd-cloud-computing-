@@ -137,7 +137,7 @@ class Platform:
     def verify_fixed(self) -> dict:
         """状态检查后另核对当前固定基线、镜像和部署身份，不用运行健康替代部署一致性。"""
         images.check_image_store(self.docker_run)
-        status = self.cli("status", "--check")
+        status = self.cli("check")
         record = status["recordedState"]
         require(status.get("passed") is True and status.get("checks") and status["mode"] == "fixed"
                 and record.get("phase") == "ready", "Integration requires a ready fixed deployment")
@@ -225,7 +225,7 @@ class Platform:
 
     def _invoke(self, args: Sequence[str], *, rejection: str | None = None) -> dict:
         command = " ".join(args[:2]) if args[0] in ("query", "load") else args[0]
-        writing = args[0] not in ("status", "query", "events")
+        writing = args[0] not in ("status", "check", "query", "events")
         if writing:
             self.ensure_writable()
             if rejection == "lease_busy":

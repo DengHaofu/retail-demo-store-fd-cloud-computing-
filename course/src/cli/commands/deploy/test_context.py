@@ -56,7 +56,7 @@ class DeployContextTest(unittest.TestCase):
     def test_invalid_render_is_reported_with_evidence(self):
         self.run_tool.return_value = Mock(returncode=0, stderr="", stdout='{"kind":"List","items":[]}')
         with self.assertRaisesRegex(DeploymentError, "empty manifest") as caught:
-            status.run()
+            status.status()
         result = self.root / caught.exception.evidence / "result.json"
         failure = json.loads(result.read_text(encoding="utf-8"))
         self.assertFalse(failure["passed"])
