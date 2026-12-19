@@ -181,7 +181,7 @@ async function main() {
   for (const at of arrivals) {
     const now = Date.now();
     if (now >= windowEndMs) { stats.unissued += 1; continue; }
-    if (inFlight >= P.maxConcurrency) { stats.unissued += 1; continue; }
+    // 等到计划发送时刻再判断并发，等待期间已有流程可能完成并释放名额。
     const wait = deadlineStart + at * 1000 - now;
     if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, windowEndMs - now)));
     if (Date.now() >= windowEndMs || inFlight >= P.maxConcurrency) { stats.unissued += 1; continue; }

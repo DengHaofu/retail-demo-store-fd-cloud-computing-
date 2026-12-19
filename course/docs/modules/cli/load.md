@@ -16,7 +16,7 @@ python -B -m cli load run --plan cli/commands/load/plans/smoke.json --records-di
 
 ## 窗口与核验
 
-1. [压测服务](../../../src/cli/services/load.py) 的 `prepare_load` 校验计划并按阶段划分窗口，再选定 `deployment/checkout` 的就绪 Pod。每次 `LoadRun.run_next()` 调用 `executor.js` 在该 Pod 内用有界 Node 进程执行一个窗口的请求。
+1. [压测服务](../../../src/cli/services/load.py) 的 `prepare_load` 校验计划并按阶段划分窗口，再选定 `deployment/checkout` 的就绪 Pod。每次 `LoadRun.run_next()` 调用 `executor.js` 在该 Pod 内用有界 Node 进程执行一个窗口的请求。执行器在每个流程的计划发送时刻检查 `maxConcurrency`，满载时只将当次流程计入 `unissued`，后续流程仍按计划尝试发送。
 2. `runner.py` 每窗口追加一条 `load.jsonl`，原始输出保存在记录目录同级的 `raw/window-*.log`。执行器异常会留下无效窗口及原因。
 3. 计划执行完毕或收到停止信号时，`LoadRun.summarize` 将已执行的窗口数与 `load.jsonl` 对照，核对窗口序号、发出数、结果分类和完成数。命令将核验结果随 `load-summary.json` 写入记录目录。集群侧订单核对由评测层负责。
 
