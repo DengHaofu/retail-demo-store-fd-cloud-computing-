@@ -1,6 +1,6 @@
 # 2026-12-20 C｜S0 候选容量参数（验证运行用，未冻结）
 
-- PR：待开 · 分支 `feat/s0-qps-per-pod` · 基线 `9bcdeb6`（#27）
+- PR：#30 · 分支 `feat/s0-qps-per-pod` · 基线 `9bcdeb6`（#27）
 - 涉及 [params.json](../../deploy/control/autoscaler/params.json)（只改 `qpsPerPod` 和说明）
 - 离线测试 480 项通过。未操作集群。参数保留 `PROVISIONAL` 标记，真机验证运行后另开 PR 冻结。
 
